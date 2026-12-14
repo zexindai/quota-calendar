@@ -2,9 +2,21 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-See when your **Codex**, **Claude Code**, and **Antigravity** quotas reset in Google Calendar. `qcal` keeps one event per quota window and moves it when the reset time changes.
+**quota-calendar** is a lightweight command-line tool that puts the next **Codex**, **Claude Code**, and **Antigravity** quota resets on one Google Calendar. Run `qcal sync` on demand or on a schedule. Each quota window gets one event that moves when the reset time changes.
 
 Weekly events are on by default. You can also track 5-hour windows, get reminders before a banked Codex reset expires, or [schedule a wake-up](#optional-wake-ups).
+
+## How it works
+
+`qcal` reads quota data locally through the tools you already use.
+
+- **Codex** — Calls `account/rateLimits/read` over JSON-RPC through `codex app-server`. If the call fails, it looks for quota data in local session logs.
+- **Antigravity** — Runs `agy usage --json` and reads separate reset times for the Gemini and Claude/GPT model groups.
+- **Claude Code** — Reads the latest `rate_limits` from the [status line](#claude-code). The hook caches only the reset time and usage percentage for each window.
+
+**Calendar sync** — `qcal` checks its local sync history and skips unchanged events. It sends event details, including the usage snapshot when available, to your Google Apps Script webhook via HTTPS POST. The script verifies `QCAL_SECRET` and uses the target key to update the matching event or create it if missing.
+
+You authorize Calendar access once in Apps Script. No local Google OAuth setup is required. `qcal` never sends AI login credentials or session logs to the webhook.
 
 ## Quick start
 
@@ -51,12 +63,12 @@ Replace `codex` with a target below, or use `qcal sync` for all enabled tools. C
 
 ## Choose what to track
 
-| Account or model group | Weekly target | 5-hour target | Quota source |
-| --- | --- | --- | --- |
-| Codex | `codex` | `codex-5h` | Codex CLI, with local sessions as a fallback |
-| Antigravity Claude/GPT | `agy-claude` | `agy-claude-5h` | `agy usage --json` |
-| Antigravity Gemini | `agy-gemini` | `agy-gemini-5h` | `agy usage --json` |
-| Standalone Claude Code | `claude` | `claude-5h` | Claude Code status line |
+| Account or model group | Weekly target | 5-hour target |
+| --- | --- | --- |
+| Codex | `codex` | `codex-5h` |
+| Antigravity Claude/GPT | `agy-claude` | `agy-claude-5h` |
+| Antigravity Gemini | `agy-gemini` | `agy-gemini-5h` |
+| Standalone Claude Code | `claude` | `claude-5h` |
 
 `agy` defaults to `agy-gemini`. To change it, edit `agy` in `[aliases]`. Syncing a weekly target also includes its enabled 5-hour event. Use a target ending in `-5h` to select just that window.
 

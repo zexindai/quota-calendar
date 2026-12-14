@@ -2,9 +2,21 @@
 
 [English](README.md) · **简体中文**
 
-把 **Codex、Claude Code 和 Antigravity** 的额度刷新时间同步到 Google Calendar。每个额度窗口只保留一条日程。刷新时间变化时，`qcal` 会原地移动这条日程。
+**quota-calendar** 是一款轻量级命令行工具，让你在同一个 Google 日历里查看 **Codex、Claude Code 和 Antigravity** 的下次额度刷新时间。可以手动运行 `qcal sync`，也可以定时同步。每个额度窗口只保留一条日程，刷新时间变化时会原地移动。
 
 默认同步每周额度。你也可以开启五小时日程、设置 Codex 重置卡到期提醒，或[安排自动唤醒](#可选的自动唤醒)。
+
+## 工作原理
+
+`qcal` 在本机通过各工具自带的接口读取额度。
+
+- **Codex** 通过 `codex app-server` 的 JSON-RPC 接口调用 `account/rateLimits/read`。查询失败时，从本地会话日志中读取额度记录。
+- **Antigravity** 运行 `agy usage --json`，分别读取 Gemini 和 Claude/GPT 两个模型组的刷新时间。
+- **Claude Code** 通过[状态栏](#claude-code)接收最新的 `rate_limits` 数据。状态栏脚本只缓存每个窗口的刷新时间和已用百分比。
+
+**日历同步**时，`qcal` 会先比对上次的本地同步记录，跳过没有变化的日程。需要写入时，它通过 HTTPS POST 将日程信息发送到你部署的 Google Apps Script Webhook。若能读到使用率，也会写进日程备注。脚本校验 `QCAL_SECRET` 后，按目标标识查找并更新日程，找不到时才创建。
+
+只需在 Apps Script 中授权一次日历访问，无需在本机配置 Google OAuth。`qcal` 不会将 AI 工具的登录凭证或会话日志发送到 Webhook。
 
 ## 快速上手
 
@@ -51,12 +63,12 @@ qcal status
 
 ## 选择同步内容
 
-| 账号或模型组 | 每周目标 | 五小时目标 | 额度来源 |
-| --- | --- | --- | --- |
-| Codex | `codex` | `codex-5h` | 优先查询 Codex CLI，失败时读取本地会话记录 |
-| Antigravity Claude/GPT | `agy-claude` | `agy-claude-5h` | `agy usage --json` |
-| Antigravity Gemini | `agy-gemini` | `agy-gemini-5h` | `agy usage --json` |
-| 独立 Claude Code | `claude` | `claude-5h` | Claude Code 状态栏 |
+| 账号或模型组 | 每周目标 | 五小时目标 |
+| --- | --- | --- |
+| Codex | `codex` | `codex-5h` |
+| Antigravity Claude/GPT | `agy-claude` | `agy-claude-5h` |
+| Antigravity Gemini | `agy-gemini` | `agy-gemini-5h` |
+| 独立 Claude Code | `claude` | `claude-5h` |
 
 `agy` 默认指向 `agy-gemini`，可在 `[aliases]` 中修改。指定每周目标时，命令会一并同步该工具已开启的五小时日程。只想同步五小时额度时，使用以 `-5h` 结尾的目标名。
 
