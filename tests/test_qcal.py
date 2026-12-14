@@ -1,0 +1,541 @@
+import io
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from quota_calendar import cli, probes  # noqa: E402
+from quota_calendar.timeparse import TimeParseError, next_weekly, parse_when, round_minute  # noqa: E402
+
+CET = timezone(timedelta(hours=1))
+NOW = datetime(2026, 12, 14, 2, 30, tzinfo=CET)
+
+
+class TimeParseTests(unittest.TestCase):
+    @unittest.skipIf(sys.version_info < (3, 9), "requires zoneinfo")
+    def test_friday_paris(self):
+        for now, expected in (
+            ("2026-12-18T00:59", "2026-12-18T01:00"),
+            ("2026-12-18T01:00", "2026-12-25T01:00"),
+            ("2026-03-27T01:00", "2026-04-03T00:00"),
+            ("2026-10-23T00:00", "2026-10-30T01:00"),
+        ):
+            with self.subTest(now=now):
+                result = next_weekly("Fri 02:00 Europe/Paris", datetime.fromisoformat(now + "+00:00"))
+                self.assertEqual(result, datetime.fromisoformat(expected + "+00:00"))
+
+    def test_relative(self):
+        self.assertEqual(parse_when("+6d12h", now=NOW, tz=CET), NOW + timedelta(days=6, hours=12))
+        self.assertEqual(parse_when("+3d", now=NOW, tz=CET), NOW + timedelta(days=3))
+        self.assertEqual(parse_when("2h30m", now=NOW, tz=CET), NOW + timedelta(hours=2, minutes=30))
+        self.assertEqual(parse_when("1w", now=NOW, tz=CET), NOW + timedelta(days=7))
+
+    def test_absolute_local(self):
+        dt = parse_when("2026-12-21 15:00", now=NOW, tz=CET)
+        self.assertEqual(dt, datetime(2026, 12, 21, 15, 0, tzinfo=CET))
+        self.assertEqual(parse_when("2026-12-21T15:00", now=NOW, tz=CET), dt)
+
+    def test_short_date_rolls_year(self):
+        self.assertEqual(parse_when("12-21 15:00", now=NOW, tz=CET).year, 2026)
+        self.assertEqual(parse_when("01-03 09:00", now=NOW, tz=CET).year, 2027)
+
+    def test_explicit_offset_and_epoch(self):
+        dt = parse_when("2026-12-20T12:38:17Z", now=NOW, tz=CET)
+        self.assertEqual(dt.utcoffset(), timedelta(0))
+        self.assertEqual(parse_when("@1797721596", tz=CET).timestamp(), 1797721596)
+
+    def test_bad(self):
+        for bad in ("", "tomorrow", "+0d", "2026-13-01 10:00"):
+            with self.assertRaises(TimeParseError):
+                parse_when(bad, now=NOW, tz=CET)
+
+    def test_round_minute(self):
+        self.assertEqual(round_minute(datetime(2026, 1, 1, 0, 0, 31, tzinfo=CET)).minute, 1)
+        self.assertEqual(round_minute(datetime(2026, 1, 1, 0, 0, 29, tzinfo=CET)).minute, 0)
+
+
+AGY_JSON = {
+    "status": "SUCCESS",
+    "response": "Gemini Models\tWeekly Limit Remaining\t40%\t2026-12-14T14:02:27Z\n",
+    "command": {"name": "usage", "data": {"groups": [
+        {"name": "Gemini Models", "buckets": [
+            {"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly",
+             "remaining_fraction": 0.4, "reset_time": "2026-12-14T14:02:27Z"},
+            {"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h",
+             "remaining_fraction": 0.01, "reset_time": "2026-12-14T03:09:04Z"}]},
+        {"name": "Claude and GPT models", "buckets": [
+            {"id": "3p-weekly", "name": "Weekly Limit Remaining", "window": "weekly",
+             "remaining_fraction": 0.45, "reset_time": "2026-12-20T12:38:17Z"}]}]}},
+}
+
+
+class ProbeParseTests(unittest.TestCase):
+    def test_codex_reset_details(self):
+        now = int(NOW.timestamp())
+        rows = [
+            {"status": "redeemed", "expiresAt": now + 1},
+            {"status": "available", "expiresAt": now - 1},
+            {"status": "available", "expiresAt": now + 80},
+            {"status": "available", "expiresAt": now + 40, "id": "private"},
+        ]
+        parse = probes.codex_reset_details
+        self.assertEqual(parse({"availableCount": 5, "credits": rows}, NOW),
+                         {"banked_resets": 5, "next_expiry_utc": "2026-12-14T01:30:40Z"})
+        for bad in (None, {}, {"availableCount": -1}, {"availableCount": False}):
+            self.assertEqual(parse(bad), {})
+        for rows in (None, [], [{}], [{"status": "unknown"}], [{"status": "available", "expiresAt": "bad"}]):
+            self.assertEqual(parse({"availableCount": 1, "credits": rows}), {"banked_resets": 1})
+        self.assertEqual(parse({"availableCount": 0}), {"banked_resets": 0, "next_expiry_utc": None})
+        permanent = [{"status": "available", "expiresAt": None}]
+        self.assertIsNone(parse({"availableCount": 1, "credits": permanent})["next_expiry_utc"])
+
+    def test_claude_statusline_minimal_cache(self):
+        reset = int((datetime.now(timezone.utc) + timedelta(days=3)).timestamp())
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"XDG_STATE_HOME": d}):
+            cache = Path(d) / "quota-calendar" / "claude-weekly.json"
+            sample = {"session_id": "private", "rate_limits": {
+                "five_hour": {"resets_at": reset - 1200, "used_percentage": 95},
+                "seven_day": {"resets_at": reset, "used_percentage": 27.5, "extra": "private"}}}
+            with mock.patch("sys.stdin", io.StringIO(json.dumps(sample))), \
+                    mock.patch.object(cli, "load_config", side_effect=AssertionError), \
+                    mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(cli.main(["claude-statusline"]), 0)
+                self.assertEqual(out.getvalue(), "")
+            self.assertEqual(cache.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(json.loads(cache.read_text()), {"resets_at": reset, "used_percentage": 27.5})
+            probes.capture_claude_statusline(io.StringIO("invalid"))
+            for bad in [None, [], {}, {"resets_at": reset}, {"resets_at": 1}, {"resets_at": reset * 1000},
+                        {"resets_at": reset, "used_percentage": -1}, {"resets_at": reset, "used_percentage": True}]:
+                probes.capture_claude_statusline(io.StringIO(json.dumps({"rate_limits": {"seven_day": bad}})))
+                self.assertEqual(probes.probe_claude().used_percent, 27.5)
+            with mock.patch("quota_calendar.probes.time.time", return_value=reset):
+                self.assertIsNone(probes.probe_claude())
+
+    def test_agy_json(self):
+        w = probes.parse_agy_usage(AGY_JSON)
+        self.assertEqual(set(w), {"gemini-weekly", "gemini-5h", "3p-weekly"})
+        self.assertEqual(w["3p-weekly"].reset, datetime(2026, 12, 20, 12, 38, 17, tzinfo=timezone.utc))
+        self.assertAlmostEqual(w["3p-weekly"].used_percent, 55.0)
+        self.assertIs(probes.pick_agy_bucket(w, "3p-weekly"), w["3p-weekly"])
+
+    def test_agy_text_fallback(self):
+        w = probes.parse_agy_usage({"response": AGY_JSON["response"]})
+        self.assertIn("gemini-weekly", w)
+        self.assertAlmostEqual(w["gemini-weekly"].used_percent, 60.0)
+
+    def test_codex_weekly_pick(self):
+        snap = {"primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": 1797213230},
+                "secondary": {"usedPercent": 63, "windowDurationMins": 10080, "resetsAt": 1797721596}}
+        w = probes.codex_windows(snap, camel=True)["weekly"]
+        self.assertEqual(w.reset.timestamp(), 1797721596)
+        self.assertEqual(w.used_percent, 63)
+        self.assertEqual(probes.codex_windows({"primary": None, "secondary": None}, camel=True), {})
+
+    def test_codex_session_fallback(self):
+        with tempfile.TemporaryDirectory() as d:
+            sess = Path(d) / "sessions" / "2026" / "12" / "13"
+            sess.mkdir(parents=True)
+            lines = [
+                {"timestamp": "2026-12-13T10:00:00Z", "payload": {"rate_limits": {"limit_id": "codex",
+                 "primary": {"used_percent": 1, "window_minutes": 300, "resets_at": 1797200000},
+                 "secondary": {"used_percent": 40, "window_minutes": 10080, "resets_at": 1797721596}}}},
+                {"timestamp": "2026-12-13T11:00:00Z", "payload": {"rate_limits": {"limit_id": "premium",
+                 "primary": None, "secondary": None}}},
+            ]
+            (sess / "rollout-x.jsonl").write_text("\n".join(json.dumps(x) for x in lines))
+            w = probes.probe_codex_sessions(Path(d), now=NOW)["weekly"]
+            self.assertEqual(w.reset.timestamp(), 1797721596)
+            self.assertEqual(w.detail["via"], "codex session log")
+
+
+# ---------------------------------------------------------------- fake Apps Script webhook
+
+class FakeAppsScript:
+    """Mimics the Code.gs semantics + Apps Script's POST -> 302 -> GET dance."""
+
+    def __init__(self, secret):
+        self.secret = secret
+        self.events = {}      # key -> {"start","end","title"}
+        self.calls = []
+        self.pending = {}
+
+    def handle(self, body):
+        self.calls.append(body)
+        if body.get("secret") != self.secret:
+            return {"ok": False, "error": "unauthorized"}
+        if body["action"] == "ping":
+            return {"ok": True, "result": "pong", "calendar": "Test", "timezone": "Europe/Berlin"}
+        key = body["key"]
+        if body["action"] == "delete":
+            return {"ok": True, "result": "deleted" if self.events.pop(key, None) else "absent"}
+        ev = self.events.get(key)
+        if ev is None:
+            self.events[key] = {"start": body["start"], "end": body["end"], "title": body["title"]}
+            return {"ok": True, "result": "created", "event_id": f"id-{key}"}
+        moved = ev["start"] != body["start"]
+        ev.update(start=body["start"], end=body["end"], title=body["title"])
+        return {"ok": True, "result": "moved" if moved else "unchanged", "event_id": f"id-{key}"}
+
+
+def make_server(fake):
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            token = str(len(fake.pending))
+            fake.pending[token] = fake.handle(body)
+            self.send_response(302)
+            self.send_header("Location", f"/echo?t={token}")
+            self.end_headers()
+
+        def do_GET(self):
+            token = self.path.split("t=")[-1]
+            data = json.dumps(fake.pending.pop(token)).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(data)
+
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+class CliFlowTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = Path(self.tmp.name)
+        self.fake = FakeAppsScript("s3cret")
+        self.srv = make_server(self.fake)
+        (d / "config.json").write_text(json.dumps({
+            "webhook_url": f"http://127.0.0.1:{self.srv.server_port}/exec", "secret": "s3cret"}))
+        self.env = mock.patch.dict(os.environ, {"QCAL_CONFIG": str(d / "config.json"),
+                                                "QCAL_STATE": str(d / "state.json"),
+                                                "XDG_STATE_HOME": str(d / "st")})
+        self.env.start()
+        future = datetime.now(timezone.utc) + timedelta(days=5, hours=3)
+        self.codex_w = probes.Window(reset=future, used_percent=63, label="codex weekly",
+                                     detail={"via": "codex app-server"})
+        self.agy_w = {"3p-weekly": probes.Window(reset=future + timedelta(days=1), used_percent=55,
+                                                 detail={"via": "agy usage", "window": "weekly"}),
+                      "gemini-weekly": probes.Window(reset=future - timedelta(days=4), used_percent=0,
+                                                     detail={"via": "agy usage", "window": "weekly"})}
+
+    def tearDown(self):
+        self.env.stop()
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.tmp.cleanup()
+
+    def run_cli(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = cli.main(list(argv))
+        return rc, out.getvalue(), err.getvalue()
+
+    def patch_probes(self, codex=None, agy=None):
+        def pc(cfg, log):
+            if isinstance(codex, Exception):
+                raise codex
+            return codex or {"weekly": self.codex_w}
+
+        def pa(cfg, log):
+            if isinstance(agy, Exception):
+                raise agy
+            return agy or self.agy_w
+        return mock.patch.multiple(probes, probe_codex=pc, probe_agy=pa)
+
+    def test_combined_run_reuses_live_reads_across_tools(self):
+        path = Path(self.tmp.name) / "wake.json"
+        path.write_text(json.dumps({"targets": {tool: {"enabled": True}
+                                                for tool in ("codex", "agy-gemini", "agy-claude")}}))
+        self.agy_w["gemini-weekly"].used_percent = 40
+        with mock.patch.object(probes, "find_bin", return_value="/mock/codex"), \
+                mock.patch.object(probes, "probe_codex_app_server", return_value={"weekly": self.codex_w}) as cx, \
+                mock.patch.object(probes, "probe_codex", side_effect=AssertionError("duplicate read")), \
+                mock.patch.object(probes, "probe_agy", return_value=self.agy_w) as agy, \
+                mock.patch("quota_calendar.wake.send_prompt") as prompt:
+            self.assertEqual(self.run_cli("run")[0], 0)
+            cx.assert_called_once()
+            agy.assert_called_once()
+            prompt.assert_not_called()
+        self.assertEqual(set(self.fake.events), {"codex", "agy-gemini", "agy-claude"})
+
+    def test_combined_run_invalid_wake_still_syncs(self):
+        (Path(self.tmp.name) / "wake.json").write_text("{")
+        with self.patch_probes():
+            rc, _, err = self.run_cli("run")
+        self.assertEqual(rc, 2)
+        self.assertIn("继续同步日历", err)
+        self.assertEqual(set(self.fake.events), {"codex", "agy-claude"})
+
+    def test_combined_run_failed_prompt_still_syncs(self):
+        (Path(self.tmp.name) / "wake.json").write_text(json.dumps({"targets": {"codex": {"enabled": True}}}))
+        full = {"weekly": probes.Window(self.codex_w.reset, 0),
+                "five_hour": probes.Window(datetime.now(timezone.utc) + timedelta(hours=5), 0)}
+        with self.patch_probes(), mock.patch("quota_calendar.wake.live_windows", return_value=full), \
+                mock.patch("quota_calendar.wake.send_prompt", side_effect=probes.ProbeError("failed")) as prompt:
+            self.assertEqual(self.run_cli("run")[0], 1)
+            prompt.assert_called_once()
+        self.assertIn("agy-claude", self.fake.events)
+
+    def test_combined_run_prefers_post_wake_read(self):
+        (Path(self.tmp.name) / "wake.json").write_text(json.dumps({"targets": {"codex": {"enabled": True}}}))
+        full = {"weekly": probes.Window(self.codex_w.reset, 0),
+                "five_hour": probes.Window(datetime.now(timezone.utc) + timedelta(hours=5), 0)}
+        with self.patch_probes(codex=AssertionError("duplicate read")), \
+                mock.patch("quota_calendar.wake.live_windows", side_effect=[full, {"weekly": self.codex_w}]) as live, \
+                mock.patch("quota_calendar.wake.send_prompt") as prompt:
+            self.assertEqual(self.run_cli("run")[0], 0)
+            self.assertEqual(live.call_count, 2)
+            prompt.assert_called_once()
+        self.assertEqual(set(self.fake.events), {"codex", "agy-claude"})
+
+    def test_sync_create_dedupe_move_force(self):
+        with self.patch_probes():
+            rc, out, _ = self.run_cli("sync")
+            self.assertEqual(rc, 0)
+            self.assertEqual(set(self.fake.events), {"codex", "agy-claude"})  # gemini unused -> skipped
+            self.assertEqual(self.fake.events["codex"]["title"], "Codex Weekly Reset")
+            self.assertEqual(self.fake.events["agy-claude"]["title"], "AGY Claude Weekly Reset")
+            self.assertIn("尚未使用", out)
+            n = len(self.fake.calls)
+
+            rc, out, _ = self.run_cli("sync")          # unchanged -> no webhook call
+            self.assertEqual(len(self.fake.calls), n)
+            self.assertIn("跳过", out)
+
+            rc, out, _ = self.run_cli("sync", "--force", "codex")
+            self.assertEqual(len(self.fake.calls), n + 1)
+
+        self.codex_w.reset += timedelta(hours=2)
+        with self.patch_probes():
+            rc, out, _ = self.run_cli("sync", "codex")
+            self.assertIn("已移动原日程", out)
+        self.assertEqual(len([k for k in self.fake.events if k == "codex"]), 1)
+
+    def test_sync_settings_and_disabled_cleanup(self):
+        path = Path(self.tmp.name) / "sync.json"
+        settings = {"sync": {"codex": {"five_hour": True}}}
+        path.write_text(json.dumps(settings))
+        short = probes.Window(datetime.now(timezone.utc) + timedelta(hours=3), 34)
+        with self.patch_probes(codex={"weekly": self.codex_w, "five_hour": short}):
+            self.run_cli("sync")
+            self.assertEqual(self.fake.events["codex-5h"]["title"], "Codex 5h Reset")
+            self.assertEqual(self.fake.calls[-1]["reminders"], [])
+            self.assertIn("Quota: 5h", self.fake.calls[-1]["description"])
+            self.fake.calls.clear()
+            settings["targets"] = {"codex-5h": {"title": "Short", "reminder_minutes": [30]}}
+            path.write_text(json.dumps(settings))
+            self.run_cli("sync", "--dry-run")
+            self.assertFalse(self.fake.calls)
+            self.run_cli("sync")
+            self.run_cli("sync")
+            self.assertEqual(len(self.fake.calls), 1)
+            self.assertEqual(self.fake.calls[0]["reminders"], [30])
+            self.assertEqual(self.fake.events["codex-5h"]["title"], "Short")
+            settings["sync"]["codex"]["five_hour"] = False
+            path.write_text(json.dumps(settings))
+            self.assertIn("将删除", self.run_cli("sync", "--dry-run")[1])
+            self.assertIn("codex-5h", self.fake.events)
+            self.run_cli("sync")
+            self.assertNotIn("codex-5h", self.fake.events)
+            self.assertIn("codex", self.fake.events)
+
+    def test_sync_expiry_independent_and_config_validation(self):
+        path = Path(self.tmp.name) / "sync.json"
+        self.codex_w.detail.update(banked_resets=1, next_expiry_utc=self.codex_w.reset.isoformat())
+        with self.patch_probes():
+            path.write_text(json.dumps({"sync": {"codex": {"weekly": False}}}))
+            self.run_cli("sync")
+            self.assertIn("codex-expiry", self.fake.events)
+            self.assertNotIn("codex", self.fake.events)
+            self.fake.calls.clear()
+            path.write_text(json.dumps({"sync": {"codex": {"reset_expiry": "false"}}}))
+            self.assertEqual(self.run_cli("sync")[0], 2)
+            self.assertFalse(self.fake.calls)
+
+    def test_banked_resets_lifecycle(self):
+        expiry = self.codex_w.reset.replace(second=43, microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+        data = self.codex_w.detail
+        data.update(banked_resets=2, next_expiry_utc=expiry)
+        with self.patch_probes():
+            self.assertEqual(self.run_cli("sync", "codex", "--dry-run")[0], 0)
+            self.assertFalse(self.fake.calls)
+            self.assertEqual(self.run_cli("sync", "codex")[0], 0)
+            weekly, exp = self.fake.calls
+            self.assertIn("Banked Resets: 2", weekly["description"])
+            self.assertEqual(weekly["reminders"], [10])
+            self.assertEqual(exp["title"], "Codex Reset Expiry")
+            self.assertEqual(exp["start"], expiry)
+            self.assertEqual(exp["reminders"], [4320, 1440])
+            self.run_cli("sync", "codex")
+            self.assertEqual(len(self.fake.calls), 2)
+
+            data.update(banked_resets=1, next_expiry_utc=expiry.replace(":43Z", ":50Z"))
+            self.run_cli("sync", "codex")
+            self.assertIn("Banked Resets: 1", self.fake.calls[-2]["description"])
+            self.assertEqual(self.fake.events["codex-expiry"]["start"], data.pop("next_expiry_utc"))
+            self.assertEqual(len(self.fake.events), 2)
+            self.run_cli("sync", "codex")
+            data.pop("banked_resets")
+            self.run_cli("sync", "codex")
+            self.assertEqual(len(self.fake.calls), 4)
+            data.update(banked_resets=0, next_expiry_utc=None)
+            self.codex_w.used_percent = 0
+            self.codex_w.reset += timedelta(days=1)
+            self.assertIn("将删除", self.run_cli("sync", "codex", "--dry-run")[1])
+            self.assertEqual(len(self.fake.calls), 4)
+            self.run_cli("sync", "codex")
+            self.assertIn("Banked Resets: 0", self.fake.calls[-2]["description"])
+            self.assertEqual(self.fake.calls[-2]["start"], weekly["start"])
+            self.assertEqual(self.fake.calls[-1]["action"], "delete")
+            self.assertEqual(set(self.fake.events), {"codex"})
+            self.run_cli("sync", "codex")
+            self.assertEqual(len(self.fake.calls), 6)
+
+    def test_expiry_runs_even_when_weekly_unused(self):
+        self.codex_w.used_percent = 0
+        self.codex_w.detail.update(banked_resets=1, next_expiry_utc=self.codex_w.reset.isoformat())
+        with self.patch_probes():
+            self.run_cli("sync", "codex")
+            self.assertEqual(set(self.fake.events), {"codex-expiry"})
+        with self.patch_probes(codex=probes.ProbeError("offline")):
+            self.run_cli("sync", "codex")
+            self.assertEqual(len(self.fake.calls), 1)
+
+    def test_calendar_descriptions(self):
+        with self.patch_probes():
+            self.assertEqual(self.run_cli("sync", "--force")[0], 0)
+        self.assertEqual(self.run_cli("set", "claude", "+3d")[0], 0)
+        expected = {
+            "codex": ("Weekly", "63%"),
+            "agy-claude": ("Weekly (Claude/GPT)", "55%"),
+            "agy-gemini": ("Weekly (Gemini)", "0%"),
+            "claude": ("Weekly", "N/A"),
+        }
+        self.assertEqual({call["key"] for call in self.fake.calls}, set(expected))
+        for call in self.fake.calls:
+            quota, usage = expected[call["key"]]
+            first, second, third, fourth = call["description"].splitlines()
+            self.assertEqual(first, f"Quota: {quota}")
+            self.assertEqual(second, f"Usage at Sync: {usage}")
+            self.assertRegex(third, r"^Last Synced: \d{4}-\d{2}-\d{2} \d{2}:\d{2} \S+$")
+            self.assertEqual(fourth, "By quota-calendar / qcal")
+
+    @unittest.skipIf(sys.version_info < (3, 9), "requires zoneinfo")
+    def test_weekly_target_auto_sync(self):
+        path = Path(os.environ["QCAL_CONFIG"])
+        cfg = json.loads(path.read_text())
+        cfg["targets"] = {"claude": {"source": "weekly", "schedule": "Fri 02:00 Europe/Paris"}}
+        path.write_text(json.dumps(cfg))
+        with self.patch_probes():
+            self.assertEqual(self.run_cli("sync")[0], 0)
+            self.assertIn("claude", self.fake.events)
+            self.assertIn("agy-claude", self.fake.events)
+            count = len(self.fake.calls)
+            self.assertEqual(self.run_cli("sync", "claude")[0], 0)
+            self.assertEqual(len(self.fake.calls), count)
+        call = next(c for c in self.fake.calls if c["key"] == "claude")
+        self.assertIn("Usage at Sync: N/A", call["description"])
+
+    def test_claude_statusline_preferred_then_fallback(self):
+        path = Path(os.environ["QCAL_CONFIG"])
+        cfg = json.loads(path.read_text())
+        cfg["targets"] = {"claude": {"source": "claude", "schedule": "Fri 02:00 Europe/Paris"}}
+        path.write_text(json.dumps(cfg))
+        estimated = self.codex_w.reset.replace(second=0, microsecond=0)
+
+        def capture(reset, usage):
+            data = {"rate_limits": {"seven_day": {"resets_at": int(reset.timestamp()), "used_percentage": usage}}}
+            probes.capture_claude_statusline(io.StringIO(json.dumps(data)))
+
+        with mock.patch.object(cli, "next_weekly", return_value=estimated):
+            self.assertEqual(self.run_cli("sync", "claude")[0], 0)
+            self.assertIn("Usage at Sync: N/A", self.fake.calls[-1]["description"])
+            capture(estimated, 0)
+            self.assertEqual(self.run_cli("sync", "claude", "--dry-run")[0], 0)
+            self.assertEqual(len(self.fake.calls), 1)
+            self.assertEqual(self.run_cli("sync", "claude")[0], 0)
+            self.assertIn("Usage at Sync: 0%", self.fake.calls[-1]["description"])
+            capture(estimated, 50)
+            self.run_cli("sync", "claude")
+            self.assertEqual(len(self.fake.calls), 2)
+            capture(estimated + timedelta(hours=1), 55)
+            self.assertIn("已移动", self.run_cli("sync", "claude")[1])
+            self.assertIn("Usage at Sync: 55%", self.fake.calls[-1]["description"])
+            self.assertEqual(set(self.fake.events), {"claude"})
+            with mock.patch.object(probes, "probe_claude", return_value=None):
+                self.assertIn("weekly Fri", self.run_cli("probe", "claude")[1])
+
+    def test_recreate_after_manual_delete(self):
+        with self.patch_probes():
+            self.run_cli("sync", "codex")
+        self.fake.events.clear()                          # user deleted it in Calendar
+        self.codex_w.reset += timedelta(hours=1)
+        with self.patch_probes():
+            self.run_cli("sync", "codex")
+        self.assertIn("codex", self.fake.events)
+
+    def test_agy_down_does_not_block_codex(self):
+        with self.patch_probes(agy=probes.ProbeError("agy usage failed: not logged in")):
+            rc, out, _ = self.run_cli("sync")
+        self.assertEqual(rc, 0)
+        self.assertEqual(set(self.fake.events), {"codex"})
+        self.assertIn("not logged in", out)
+        log = (Path(self.tmp.name) / "st" / "quota-calendar" / "qcal.log").read_text()
+        self.assertIn("probe skipped", log)
+
+    def test_dry_run_sends_nothing_and_hides_secret(self):
+        with self.patch_probes():
+            rc, out, _ = self.run_cli("sync", "--dry-run")
+        self.assertEqual(self.fake.calls, [])
+        self.assertIn("dry-run", out)
+        self.assertNotIn("s3cret", out)
+        self.assertFalse((Path(self.tmp.name) / "state.json").exists())
+
+    def test_manual_set_alias_and_relative(self):
+        rc, out, _ = self.run_cli("set", "agy", "+6d12h")
+        self.assertEqual(rc, 0)
+        ev = self.fake.events["agy-gemini"]
+        self.assertEqual(ev["title"], "AGY Gemini Weekly Reset")
+        start = datetime.fromisoformat(ev["start"].replace("Z", "+00:00"))
+        delta = start - datetime.now(timezone.utc)
+        self.assertTrue(timedelta(days=6, hours=11, minutes=58) < delta < timedelta(days=6, hours=12, minutes=1))
+        rc, _, _ = self.run_cli("set", "claude", "2099-01-05", "09:00")
+        self.assertEqual(rc, 0)
+        self.assertIn("claude", self.fake.events)
+        self.assertEqual(self.fake.events["claude"]["title"], "Claude Weekly Reset")
+
+    def test_set_rejects_past_and_bad(self):
+        self.assertEqual(self.run_cli("set", "codex", "2020-01-01 10:00")[0], 2)
+        self.assertEqual(self.run_cli("set", "codex", "whenever")[0], 2)
+        self.assertEqual(self.run_cli("set", "nosuch", "+1d")[0], 2)
+
+    def test_bad_secret_reports_error(self):
+        self.fake.secret = "other"
+        rc, _, err = self.run_cli("set", "codex", "+2d")
+        self.assertEqual(rc, 1)
+        self.assertIn("unauthorized", err)
+
+    def test_ping_and_delete(self):
+        self.assertEqual(self.run_cli("ping")[0], 0)
+        self.run_cli("set", "codex", "+2d")
+        rc, out, _ = self.run_cli("delete", "codex")
+        self.assertIn("已删除", out)
+        self.assertNotIn("codex", self.fake.events)
+
+
+if __name__ == "__main__":
+    unittest.main()

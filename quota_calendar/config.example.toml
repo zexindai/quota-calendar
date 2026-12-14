@@ -1,0 +1,77 @@
+# qcal 每次运行都会重新读取此文件。请将文件权限保持为 600。
+[general]
+timezone = ""                     # 留空跟随本机时区
+event_duration_minutes = 15
+dedupe_tolerance_seconds = 120
+skip_when_unused = true
+
+[google]
+webhook_url = "https://script.google.com/macros/s/XXXXXXXX/exec"
+secret = "change-me-to-the-same-value-as-QCAL_SECRET"
+calendar_id = ""                  # 留空使用默认日历
+
+[aliases]
+agy = "agy-gemini"
+
+# 日历同步。显式关闭会在下次完整同步时清理对应的自动日程。
+[sync.codex]
+weekly = true
+five_hour = false
+reset_expiry = true
+
+[sync.agy-claude]
+weekly = true
+five_hour = false
+
+[sync.agy-gemini]
+weekly = true
+five_hour = false
+
+[sync.claude]
+weekly = true
+five_hour = false
+source = "claude"                 # 从 Claude Code 状态栏读取
+# schedule = "Fri 02:00 Europe/Paris"  # 没有周额度数据时的可选兜底
+
+[reminders]
+weekly = [10]                     # 提前提醒的分钟数
+five_hour = []                    # 空列表关闭提醒
+reset_expiry = [4320, 1440]       # 提前 3 天和 1 天
+
+# 可按日程覆盖标题、时长、颜色或提醒
+# [targets.agy-gemini-5h]
+# reminder_minutes = [15]
+
+# 唤醒策略。只有下方 wake.targets 中单独开启的工具才会发送模型请求。
+[wake]
+timezone = "Europe/Paris"
+reset_lag_seconds = 180           # 连续模式在额度刷新后等待的秒数
+cooldown_minutes = 30
+min_weekly_remaining = 10         # 剩余周额度百分比下限
+
+[wake.weekly]
+enabled = true
+mode = "continuous"
+
+[wake.five_hour]
+enabled = true
+mode = "scheduled"
+times = ["08:00"]
+weekdays = [1, 2, 3, 4, 5, 6, 7]  # 周一到周日
+grace_minutes = 10
+
+[wake.targets.agy-claude]
+enabled = false
+model = "claude-sonnet-5-5-low"
+
+[wake.targets.agy-gemini]
+enabled = false
+model = "gemini-4-hydrogen-low"
+
+[wake.targets.codex]
+enabled = false
+model = "gpt-6-luna"
+
+[wake.targets.claude]
+enabled = false
+model = "haiku"

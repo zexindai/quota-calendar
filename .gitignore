@@ -1,0 +1,20 @@
+# Secrets / local config — never commit
+config.json
+config.toml
+*.local.toml
+sync.json
+wake.json
+*.local.json
+.env
+.env.*
+.clasp.json
+.clasprc.json
+.codex-attachments/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
