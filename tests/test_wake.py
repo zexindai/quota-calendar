@@ -172,6 +172,39 @@ class WakeTests(unittest.TestCase):
             self.check()
         self.send_prompt.assert_not_called()
 
+    def test_early_reset_triggers_wake_immediately_in_combined_run(self):
+        self.history.parent.mkdir(parents=True, exist_ok=True)
+        self.history.write_text(json.dumps({"codex": {"weekly": (MORNING + timedelta(days=4)).timestamp()}}))
+        self.live_windows.return_value = windows(MORNING, weekly=0, short=0)
+        with mock.patch.object(wake, "datetime") as clock:
+            clock.now.return_value = MORNING
+            self.assertEqual(wake.run_wake(self.cfg, [], self.ui, False, snapshots={}), (["codex"], 0))
+        self.send_prompt.assert_called_once()
+        saved = json.loads(self.history.read_text())["codex"]
+        self.assertEqual(saved["weekly"], (MORNING + timedelta(days=7)).timestamp())
+
+    def test_post_wake_zero_percent_stays_anchored(self):
+        self.assertEqual(self.check(MORNING), (["codex"], 0))
+        anchored = {
+            "weekly": probes.Window(MORNING + timedelta(days=7) - timedelta(seconds=15), 0),
+            "five_hour": probes.Window(MORNING + timedelta(hours=5) - timedelta(seconds=15), 0),
+        }
+        self.live_windows.return_value = anchored
+        with mock.patch.object(wake, "datetime") as clock:
+            clock.now.return_value = MORNING
+            wake.refresh_after_wake(["codex"], self.cfg)
+        saved = json.loads(self.history.read_text())["codex"]
+        self.assertEqual(saved["weekly"], anchored["weekly"].reset.timestamp())
+        self.assertEqual(saved["five_hour"], anchored["five_hour"].reset.timestamp())
+
+        with mock.patch.object(wake, "datetime") as clock:
+            clock.now.return_value = MORNING + timedelta(minutes=30)
+            self.assertEqual(wake.run_wake(self.cfg, [], self.ui, False, snapshots={}), ([], 0))
+        self.send_prompt.assert_called_once()
+        saved_after = json.loads(self.history.read_text())["codex"]
+        self.assertEqual(saved_after["weekly"], anchored["weekly"].reset.timestamp())
+        self.assertEqual(saved_after["five_hour"], anchored["five_hour"].reset.timestamp())
+
 
 class PromptTests(unittest.TestCase):
     @mock.patch.object(probes, "find_bin", return_value="/mock/cli")

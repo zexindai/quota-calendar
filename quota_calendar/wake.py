@@ -16,6 +16,7 @@ from .timeparse import TimeParseError, local_tz
 
 log = logging.getLogger("qcal")
 PERIOD_SECONDS = {"weekly": 7 * 86400, "five_hour": 5 * 3600}
+EARLY_RESET_TOLERANCE = 120
 SCHEDULE = {"times": ["08:00"], "weekdays": [1, 2, 3, 4, 5, 6, 7], "grace_minutes": 10}
 DEFAULTS = {
     "enabled": False, "model": "auto", "timezone": "Europe/Paris",
@@ -154,9 +155,10 @@ def agy_windows(name, buckets):
             "five_hour": buckets.get(prefix + "-5h")}
 
 
-def observe(name, windows, state, now):
+def observe(name, windows, state, now, *, anchored=False):
     """Remember anchored resets, never a floating 100%-remaining timestamp."""
     usage = {}
+    now_ts = now.timestamp()
     for period in PERIOD_SECONDS:
         w = windows.get(period)
         if not w or w.used_percent is None or w.detail.get("via") in ("agy usage (text)", "codex session log"):
@@ -167,8 +169,13 @@ def observe(name, windows, state, now):
                 state[period] = max(state.get(period, 0), w.reset.timestamp())
                 usage[period] = 0
             continue
-        if name == "claude" or w.used_percent > 0:
-            state[period] = w.reset.timestamp()
+        reset_ts = w.reset.timestamp()
+        if name == "claude" or w.used_percent > 0 or anchored:
+            state[period] = reset_ts
+        else:
+            old_reset = state.get(period, 0)
+            if old_reset > now_ts and reset_ts > old_reset + EARLY_RESET_TOLERANCE:
+                state.pop(period, None)
         usage[period] = w.used_percent
     return usage
 
@@ -196,8 +203,11 @@ def remember_sync(snapshots, now):
             if state.get("attempt", 0) >= now.timestamp():
                 continue
             observe(name, windows, state, now)
-            if state and state != history.get(name):
-                history[name] = state
+            if state != history.get(name, {}):
+                if state:
+                    history[name] = state
+                else:
+                    history.pop(name, None)
                 changed = True
         if changed:
             save_json(path, history)
@@ -279,7 +289,7 @@ def refresh_after_wake(names, cfg):
             log.warning("%s post-wake probe skipped: %s", name, exc)
             shared[source] = (None, str(exc))
             continue
-        observe(name, windows, history[name], datetime.now(timezone.utc))
+        observe(name, windows, history[name], datetime.now(timezone.utc), anchored=True)
         if source != "claude":
             shared[source] = (cache.get(source, windows), None)
     save_json(path, history)
@@ -360,9 +370,10 @@ def run_wake(cfg, targets, ui, dry_run, *, snapshots=None):
             failed = 1
             continue
         # One request may start BOTH windows. Preserve already-running deadlines.
+        finished = datetime.now(timezone.utc)
         for period, seconds in PERIOD_SECONDS.items():
             if usage[period] == 0 and state.get(period, 0) <= now.timestamp():
-                state[period] = now.timestamp() + seconds
+                state[period] = finished.timestamp() + seconds
         save_json(path, history)
         log.info("%s wake completed (%s)", name, reason)
         ui.info(f"[{name}] 已发送一次唤醒请求 ({reason})")

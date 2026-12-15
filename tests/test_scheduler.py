@@ -95,10 +95,39 @@ class SchedulerTests(unittest.TestCase):
 
     def test_floating_and_fallback_values_do_not_shift_deadlines(self):
         save_json(self.history, self.state)
-        for used, via in ((0, "codex app-server"), (50, "codex session log")):
-            data = {"weekly": probes.Window(NOW + timedelta(days=7), used, detail={"via": via})}
-            wake.remember_sync({"codex": (data, None)}, NOW)
-            self.assertEqual(json.loads(self.history.read_text()), self.state)
+        # Fallback session log never shifts deadlines.
+        data = {"weekly": probes.Window(NOW + timedelta(days=7), 50, detail={"via": "codex session log"})}
+        wake.remember_sync({"codex": (data, None)}, NOW)
+        self.assertEqual(json.loads(self.history.read_text()), self.state)
+
+        # Freshly anchored used=0 within 120s of RESET keeps the existing deadline.
+        near = {"weekly": probes.Window(RESET + timedelta(seconds=60), 0, detail={"via": "codex app-server"})}
+        wake.remember_sync({"codex": (near, None)}, NOW)
+        self.assertEqual(json.loads(self.history.read_text()), self.state)
+
+        # Floating used=0 with no prior deadline or an already-expired deadline does not record NOW + 7d.
+        self.history.unlink()
+        floating = {"weekly": probes.Window(NOW + timedelta(days=7), 0, detail={"via": "codex app-server"})}
+        wake.remember_sync({"codex": (floating, None)}, NOW)
+        self.assertFalse(self.history.exists())
+
+        expired = {"codex": {"weekly": (NOW - timedelta(seconds=10)).timestamp()}}
+        save_json(self.history, expired)
+        wake.remember_sync({"codex": (floating, None)}, NOW)
+        self.assertEqual(json.loads(self.history.read_text()), expired)
+
+    def test_early_reset_clears_stale_future_deadline(self):
+        stale = {"codex": {"weekly": (NOW + timedelta(days=4)).timestamp()}}
+        save_json(self.history, stale)
+        live = {"weekly": probes.Window(NOW + timedelta(days=7), 0, detail={"via": "codex app-server"})}
+        wake.remember_sync({"codex": (live, None)}, NOW)
+        self.assertEqual(json.loads(self.history.read_text()), {})
+
+        # Natural expiry inside reset_lag_seconds must NOT be cleared prematurely.
+        natural = {"codex": {"weekly": (NOW - timedelta(seconds=10)).timestamp()}}
+        save_json(self.history, natural)
+        wake.remember_sync({"codex": (live, None)}, NOW)
+        self.assertEqual(json.loads(self.history.read_text()), natural)
 
     @mock.patch.object(scheduler.subprocess, "run")
     def test_single_dynamic_timer_and_regular_fallback(self, run):

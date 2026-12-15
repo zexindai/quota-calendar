@@ -395,15 +395,19 @@ class CliFlowTests(unittest.TestCase):
             data.update(banked_resets=0, next_expiry_utc=None)
             self.codex_w.used_percent = 0
             self.codex_w.reset += timedelta(days=1)
-            self.assertIn("将删除", self.run_cli("sync", "codex", "--dry-run")[1])
+            dry_out = self.run_cli("sync", "codex", "--dry-run")[1]
+            self.assertIn("[codex] [dry-run] 将删除日历事件", dry_out)
+            self.assertIn("[codex-expiry] [dry-run] 将删除日历事件", dry_out)
             self.assertEqual(len(self.fake.calls), 4)
             self.run_cli("sync", "codex")
-            self.assertIn("Banked Resets: 0", self.fake.calls[-2]["description"])
-            self.assertEqual(self.fake.calls[-2]["start"], weekly["start"])
-            self.assertEqual(self.fake.calls[-1]["action"], "delete")
-            self.assertEqual(set(self.fake.events), {"codex"})
+            self.assertEqual([c["action"] for c in self.fake.calls[-2:]], ["delete", "delete"])
+            self.assertEqual(self.fake.events, {})
             self.run_cli("sync", "codex")
             self.assertEqual(len(self.fake.calls), 6)
+            self.codex_w.used_percent = 5
+            self.run_cli("sync", "codex")
+            self.assertIn("Banked Resets: 0", self.fake.calls[-1]["description"])
+            self.assertEqual(set(self.fake.events), {"codex"})
 
     def test_expiry_runs_even_when_weekly_unused(self):
         self.codex_w.used_percent = 0
@@ -535,6 +539,87 @@ class CliFlowTests(unittest.TestCase):
         rc, out, _ = self.run_cli("delete", "codex")
         self.assertIn("已删除", out)
         self.assertNotIn("codex", self.fake.events)
+
+
+    def test_early_reset_deletes_stale_managed_event_only(self):
+        with self.patch_probes():
+            self.assertEqual(self.run_cli("sync", "codex")[0], 0)
+        self.assertIn("codex", self.fake.events)
+
+        # Simulate an early reset: unused quota with reset shifted forward >120s.
+        self.codex_w.used_percent = 0
+        self.codex_w.reset += timedelta(days=2)
+        with self.patch_probes():
+            rc, out, _ = self.run_cli("sync", "codex", "--dry-run")
+        self.assertEqual(rc, 0)
+        self.assertIn("将删除", out)
+        self.assertIn("codex", self.fake.events)
+        state_file = Path(os.environ["QCAL_STATE"])
+        self.assertIn("codex", json.loads(state_file.read_text()))
+
+        with self.patch_probes():
+            rc, out, _ = self.run_cli("sync", "codex")
+        self.assertEqual(rc, 0)
+        self.assertIn("已删除", out)
+        self.assertNotIn("codex", self.fake.events)
+        self.assertNotIn("codex", json.loads(state_file.read_text()))
+        calls = len(self.fake.calls)
+
+        with self.patch_probes():
+            self.assertEqual(self.run_cli("sync", "codex")[0], 0)
+        self.assertEqual(len(self.fake.calls), calls)
+
+        # Manually set events must NOT be auto-deleted on early reset.
+        self.assertEqual(self.run_cli("set", "codex", "+4d")[0], 0)
+        self.assertIn("codex", self.fake.events)
+        self.codex_w.reset += timedelta(days=4)
+        with self.patch_probes():
+            self.assertEqual(self.run_cli("sync", "codex")[0], 0)
+        self.assertIn("codex", self.fake.events)
+
+        # Fallback session log must NOT delete a managed future event.
+        self.assertEqual(self.run_cli("delete", "codex")[0], 0)
+        self.codex_w.used_percent = 63
+        self.codex_w.reset = datetime.now(timezone.utc) + timedelta(days=4)
+        with self.patch_probes():
+            self.assertEqual(self.run_cli("sync", "codex")[0], 0)
+        self.codex_w.used_percent = 0
+        self.codex_w.reset += timedelta(days=2)
+        self.codex_w.detail["via"] = "codex session log"
+        with self.patch_probes():
+            self.assertEqual(self.run_cli("sync", "codex")[0], 0)
+        self.assertIn("codex", self.fake.events)
+
+    def test_early_reset_combined_run_wakes_and_syncs_with_zero_post_wake_usage(self):
+        with self.patch_probes():
+            self.assertEqual(self.run_cli("sync", "codex")[0], 0)
+        (Path(self.tmp.name) / "wake.json").write_text(json.dumps({"targets": {"codex": {"enabled": True}}}))
+        now = datetime.now(timezone.utc)
+        new_weekly = now + timedelta(days=7)
+        new_short = now + timedelta(hours=5)
+        pre_wake = {
+            "weekly": probes.Window(new_weekly, 0, label="codex weekly", detail={"via": "codex app-server"}),
+            "five_hour": probes.Window(new_short, 0, label="codex five_hour", detail={"via": "codex app-server"}),
+        }
+        post_wake = {
+            "weekly": probes.Window(new_weekly, 0, label="codex weekly", detail={"via": "codex app-server"}),
+            "five_hour": probes.Window(new_short, 0, label="codex five_hour", detail={"via": "codex app-server"}),
+        }
+        again = {
+            "weekly": probes.Window(new_weekly, 0, label="codex weekly", detail={"via": "codex app-server"}),
+            "five_hour": probes.Window(new_short, 0, label="codex five_hour", detail={"via": "codex app-server"}),
+        }
+        expected_start = round_minute(new_weekly).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with self.patch_probes(codex=AssertionError("duplicate read")), \
+                mock.patch("quota_calendar.wake.live_windows", side_effect=[pre_wake, post_wake, again]), \
+                mock.patch("quota_calendar.wake.send_prompt") as prompt:
+            self.assertEqual(self.run_cli("run")[0], 0)
+            prompt.assert_called_once()
+            self.assertEqual(self.fake.events["codex"]["start"], expected_start)
+
+            self.assertEqual(self.run_cli("run")[0], 0)
+            prompt.assert_called_once()
+            self.assertEqual(self.fake.events["codex"]["start"], expected_start)
 
 
 if __name__ == "__main__":

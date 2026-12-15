@@ -265,6 +265,7 @@ def cmd_sync(args, cfg, ui: UI) -> int:
             if spec.get("remove_disabled") and managed:
                 failed += delete_target(cfg, state, ui, name, args.dry_run)
     snapshots = getattr(args, "snapshots", {})
+    woke = set(getattr(args, "woke", ()))
     started = datetime.now(timezone.utc)
     results = collect_auto(cfg, ui, wanted, snapshots)
     if not args.dry_run:
@@ -295,16 +296,29 @@ def cmd_sync(args, cfg, ui: UI) -> int:
             log.warning("%s probe returned past reset %s", name, to_utc_iso(w.reset))
             continue
         reset = w.reset
+        tool = name[:-3] if name.endswith("-5h") else name
+        just_woke = tool in woke and name != CODEX_EXPIRY
         if (cfg.get("skip_when_unused", True) and w.used_percent is not None and w.used_percent <= 0
-                and w.detail.get("via") != probes.CLAUDE_VIA and not args.force):
-            # A redemption may change the balance before the new week is anchored.
+                and w.detail.get("via") != probes.CLAUDE_VIA and not args.force and not just_woke):
             previous = state.get(name, {})
+            prev_reset = from_iso(previous["reset"]) if previous.get("reset") else None
+            managed = previous.get("managed", bool(previous.get("via")) and
+                                   not previous["via"].startswith("manual"))
+            is_live = w.detail.get("via") not in ("codex session log", "agy usage (text)")
+            early_tol = max(float(cfg.get("dedupe_tolerance_seconds", 120)), 120.0)
+            if (managed and is_live and prev_reset and prev_reset > now
+                    and w.reset > prev_reset + timedelta(seconds=early_tol)):
+                ui.info(f"[{name}] 检测到提前重置，旧日程已失效")
+                log.info("%s early reset detected (was %s, now unused); deleting stale event",
+                         name, to_utc_iso(prev_reset))
+                failed += delete_target(cfg, state, ui, name, args.dry_run)
+                continue
+            # A metadata/balance change while still on the same anchored deadline.
             count = w.detail.get("banked_resets")
             changed = previous.get("signature") != event_signature(cfg, name)
             balance_changed = name == "codex" and count is not None and count != previous.get("banked_resets")
-            if ((changed or balance_changed)
-                    and previous.get("reset") and from_iso(previous["reset"]) > now):
-                reset = from_iso(previous["reset"])
+            if (changed or balance_changed) and prev_reset and prev_reset > now:
+                reset = prev_reset
             else:
                 ui.info(f"[{name}] 跳过：当前额度尚未使用，刷新时间未锚定（--force 可强制）")
                 log.info("%s unused quota, reset not anchored; skipped", name)
@@ -350,7 +364,7 @@ def cmd_wake(args, cfg, ui):
             return failed
     with state_lock("sync"):
         options = argparse.Namespace(targets=targets, dry_run=args.dry_run, force=False,
-                                     snapshots=snapshots)
+                                     snapshots=snapshots, woke=woke)
         return max(failed, cmd_sync(options, sync_cfg, ui))
 
 
