@@ -167,15 +167,21 @@ def observe(name, windows, state, now, *, anchored=False):
             if name == "claude":
                 # StatusLine is passive. Only a previously observed boundary can be inferred.
                 state[period] = max(state.get(period, 0), w.reset.timestamp())
+                if period == "weekly":
+                    state["weekly_used"] = 0
                 usage[period] = 0
             continue
         reset_ts = w.reset.timestamp()
         if name == "claude" or w.used_percent > 0 or anchored:
             state[period] = reset_ts
+            if period == "weekly":
+                state["weekly_used"] = w.used_percent
         else:
             old_reset = state.get(period, 0)
             if old_reset > now_ts and reset_ts > old_reset + EARLY_RESET_TOLERANCE:
                 state.pop(period, None)
+                if period == "weekly":
+                    state.pop("weekly_used", None)
         usage[period] = w.used_percent
     return usage
 
@@ -374,6 +380,8 @@ def run_wake(cfg, targets, ui, dry_run, *, snapshots=None):
         for period, seconds in PERIOD_SECONDS.items():
             if usage[period] == 0 and state.get(period, 0) <= now.timestamp():
                 state[period] = finished.timestamp() + seconds
+                if period == "weekly":
+                    state.pop("weekly_used", None)
         save_json(path, history)
         log.info("%s wake completed (%s)", name, reason)
         ui.info(f"[{name}] 已发送一次唤醒请求 ({reason})")

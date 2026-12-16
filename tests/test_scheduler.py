@@ -162,3 +162,26 @@ class SchedulerTests(unittest.TestCase):
             self.assertEqual(cli.main(["-q", "run", "--timer"]), 0)
             sync.assert_not_called()
             replan.assert_called_once()
+
+    def test_skip_hopeless_five_hour_slot_when_weekly_exhausted(self):
+        policy = self.rules["codex"]
+        policy["five_hour"]["times"] = ["15:03"]
+        weekly_future = (NOW + timedelta(days=3, hours=1)).timestamp()
+        state = {"codex": {"weekly": weekly_future, "weekly_used": 95}}
+        self.assertEqual(scheduler.next_wake(self.rules, state, NOW),
+                         (int(weekly_future + 180), "codex", "weekly"))
+        state["codex"]["weekly_used"] = 100
+        self.assertEqual(scheduler.next_wake(self.rules, state, NOW),
+                         (int(weekly_future + 180), "codex", "weekly"))
+
+        # Slot at or after weekly reset is still scheduled; non-exhausted keeps 15:03.
+        policy["weekly"]["enabled"] = False
+        policy["five_hour"]["times"] = ["15:30"]
+        state["codex"]["weekly"] = (NOW + timedelta(minutes=10)).timestamp()
+        self.assertEqual(scheduler.next_wake(self.rules, state, NOW),
+                         (int((NOW + timedelta(minutes=30)).timestamp()), "codex", "five_hour"))
+        state["codex"]["weekly_used"] = 50
+        policy["five_hour"]["times"] = ["15:03"]
+        state["codex"]["weekly"] = weekly_future
+        self.assertEqual(scheduler.next_wake(self.rules, state, NOW),
+                         (int((NOW + timedelta(minutes=3)).timestamp()), "codex", "five_hour"))

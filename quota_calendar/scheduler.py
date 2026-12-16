@@ -29,6 +29,12 @@ def next_wake(rules, history, now):
         if not policy["enabled"]:
             continue
         state = history.get(name, {})
+        weekly_reset = state.get("weekly", 0)
+        weekly_used = state.get("weekly_used")
+        weekly_exhausted = (
+            weekly_used is not None
+            and (weekly_used >= 100 or 100 - weekly_used < policy["min_weekly_remaining"])
+        )
         for period in wake.PERIOD_SECONDS:
             rule = policy[period]
             if not rule["enabled"]:
@@ -40,6 +46,8 @@ def next_wake(rules, history, now):
             else:
                 for start, slot in wake.schedule_times(rule, now, policy["timezone"], range(8)):
                     if start <= now.timestamp() or state.get(period + "_slot") == slot:
+                        continue
+                    if period == "five_hour" and weekly_exhausted and start < weekly_reset:
                         continue
                     if start >= ready:
                         candidates.append((int(start), name, period))

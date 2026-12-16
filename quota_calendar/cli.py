@@ -6,7 +6,9 @@ import hashlib
 import json
 import logging
 import logging.handlers
+import os
 import secrets
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -57,31 +59,67 @@ def setup_logging(verbose: bool) -> None:
 
 # --------------------------------------------------------------------------- core
 
+def format_title(base: str, used: Optional[float], lang: str, mode: str) -> str:
+    if mode == "off" or used is None:
+        return base
+    clamped = max(0.0, min(100.0, float(used)))
+    if mode == "remaining":
+        pct = round(100.0 - clamped)
+        return f"{base}（剩余 {pct}%）" if lang == "zh" else f"{base} ({pct}% left)"
+    pct = round(clamped)
+    return f"{base}（已用 {pct}%）" if lang == "zh" else f"{base} ({pct}% used)"
+
+
 def build_payload(cfg: Dict[str, Any], target: str, reset: datetime, info: Dict[str, Any]) -> Dict[str, Any]:
     spec = cfg["targets"][target]
     tz = local_tz(cfg.get("timezone") or None)
     duration = max(1, int(spec.get("event_duration_minutes", cfg.get("event_duration_minutes", 15))))
+    lang = cfg.get("event_language", "en")
+    mode = cfg.get("event_title_quota", "remaining")
     group = {"3p": "Claude/GPT", "gemini": "Gemini"}.get(spec.get("bucket", "").split("-")[0])
-    quota = "5h" if target.endswith("-5h") else "Weekly"
-    if group:
-        quota += f" ({group})"
     used = info.get("used_percent")
-    usage = f"{used:.0f}%" if used is not None else "N/A"
     count = info.get("banked_resets")
-    if target == CODEX_EXPIRY:
-        lines = ["Quota: Codex", f"Banked Resets: {count if count is not None else 'N/A'}"]
+    default_title = f"{target} 额度刷新" if lang == "zh" else f"{target} Reset"
+    base_title = spec.get("title") or default_title
+    title = format_title(base_title, None if target == CODEX_EXPIRY else used, lang, mode)
+    if lang == "zh":
+        if target == CODEX_EXPIRY:
+            lines = ["额度：Codex", f"可用重置次数：{count if count is not None else '未知'}"]
+        else:
+            quota = "5小时" if target.endswith("-5h") else "每周"
+            if group:
+                quota += f"（{group}）"
+            if target == "codex" and count is not None:
+                quota += f" · 可用重置 {count} 次"
+            if used is not None:
+                clamped = max(0.0, min(100.0, float(used)))
+                usage_line = f"同步时额度：剩余 {round(100.0 - clamped)}%（已用 {round(clamped)}%）"
+            else:
+                usage_line = "同步时额度：暂无"
+            lines = [f"额度：{quota}", usage_line]
+        lines += [
+            f"上次同步：{datetime.now(tz):%Y-%m-%d %H:%M %Z}",
+            "由 quota-calendar / qcal 同步",
+        ]
     else:
-        if target == "codex" and count is not None:
-            quota += f" · Banked Resets: {count}"
-        lines = [f"Quota: {quota}", f"Usage at Sync: {usage}"]
-    lines += [
-        f"Last Synced: {datetime.now(tz):%Y-%m-%d %H:%M %Z}",
-        "By quota-calendar / qcal",
-    ]
+        quota = "5h" if target.endswith("-5h") else "Weekly"
+        if group:
+            quota += f" ({group})"
+        usage = f"{used:.0f}%" if used is not None else "N/A"
+        if target == CODEX_EXPIRY:
+            lines = ["Quota: Codex", f"Banked Resets: {count if count is not None else 'N/A'}"]
+        else:
+            if target == "codex" and count is not None:
+                quota += f" · Banked Resets: {count}"
+            lines = [f"Quota: {quota}", f"Usage at Sync: {usage}"]
+        lines += [
+            f"Last Synced: {datetime.now(tz):%Y-%m-%d %H:%M %Z}",
+            "By quota-calendar / qcal",
+        ]
     payload = {
         "action": "upsert",
         "key": target,
-        "title": spec.get("title") or f"{target} Reset",
+        "title": title,
         "start": to_utc_iso(reset),
         "end": to_utc_iso(reset + timedelta(minutes=duration)),
         "description": "\n".join(lines),
@@ -97,6 +135,8 @@ def event_signature(cfg, target):
     keys = ("title", "calendar_id", "color", "reminder_minutes", "event_duration_minutes", "bucket")
     settings = {k: spec.get(k, cfg.get(k)) for k in keys}
     settings["timezone"] = cfg.get("timezone")
+    settings["event_language"] = cfg.get("event_language", "en")
+    settings["event_title_quota"] = cfg.get("event_title_quota", "remaining")
     return hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
 
 
@@ -109,9 +149,11 @@ def push(cfg, state, ui: UI, target: str, reset: datetime, info: Dict[str, Any],
     prev = state.get(target, {})
     prev_reset = from_iso(prev["reset"]) if prev.get("reset") else None
     tol = 0 if target == CODEX_EXPIRY else float(cfg.get("dedupe_tolerance_seconds", 120))
+    payload = build_payload(cfg, target, reset, info)
     same = prev_reset is not None and abs((reset - prev_reset).total_seconds()) <= tol
     signature = event_signature(cfg, target)
     same = same and prev.get("signature") == signature
+    same = same and prev.get("title") == payload["title"]
     count = info.get("banked_resets")
     if count is not None and count != prev.get("banked_resets"):
         same = False
@@ -130,16 +172,46 @@ def push(cfg, state, ui: UI, target: str, reset: datetime, info: Dict[str, Any],
         head += f"  已用 {info['used_percent']:.0f}%"
     head += f"  via {info.get('via', 'manual')}"
 
+    now = datetime.now(timezone.utc)
+    if same and not force and not dry_run:
+        verify_hours = int(cfg.get("verify_interval_hours", 24))
+        last_check = prev.get("verified_at") or prev.get("synced_at")
+        if verify_hours > 0 and last_check:
+            try:
+                elapsed = (now - from_iso(last_check)).total_seconds()
+            except ValueError:
+                elapsed = 0
+            if elapsed >= verify_hours * 3600:
+                try:
+                    check = webhook.call(
+                        cfg["webhook_url"], cfg["secret"],
+                        {"action": "get", "key": target, "calendar_id": payload["calendar_id"]},
+                        float(cfg.get("http_timeout_seconds", 30)),
+                    )
+                except webhook.WebhookError as exc:
+                    log.warning("%s periodic verify failed: %s", target, exc)
+                else:
+                    if check.get("result") == "absent":
+                        ui.info(f"[{target}] 检测到日历中原日程已被删除，将重新创建")
+                        log.warning("%s remote event missing; recreating", target)
+                        same = False
+                    elif check.get("result") == "found":
+                        prev["verified_at"] = to_utc_iso(now)
+                        save_state(state)
+
     if same and not force:
         ui.info(f"{head}\n    = 与上次同步一致，跳过（--force 可强制覆盖）")
         log.info("%s unchanged (%s), skipped", target, to_utc_iso(reset))
         return "unchanged"
 
-    payload = build_payload(cfg, target, reset, info)
+    old_cal = prev.get("calendar_id")
+    new_cal = payload["calendar_id"]
     if dry_run:
         ui.info(head)
         if prev_reset:
             ui.info(f"    上次同步：{fmt_local(prev_reset, tz)}" + ("（相同，但 --force）" if same else ""))
+        if old_cal is not None and old_cal != new_cal:
+            ui.info(f"    [dry-run] 切换日历后将删除旧日历事件 (calendar_id={old_cal or 'default'})")
         ui.info("    [dry-run] 将发送到 webhook（secret 已隐藏）：")
         ui.info("    " + json.dumps(payload, ensure_ascii=False, indent=2).replace("\n", "\n    "))
         log.info("%s dry-run -> %s", target, payload["start"])
@@ -152,12 +224,16 @@ def push(cfg, state, ui: UI, target: str, reset: datetime, info: Dict[str, Any],
         log.error("%s webhook failed: %s", target, exc)
         return "error"
 
+    now_iso = to_utc_iso(datetime.now(timezone.utc))
     result = resp.get("result", "ok")
     state[target] = {
         "reset": to_utc_iso(reset),
-        "synced_at": to_utc_iso(datetime.now(timezone.utc)),
+        "synced_at": now_iso,
+        "verified_at": now_iso,
         "via": info.get("via", "manual"),
         "signature": signature,
+        "title": payload["title"],
+        "calendar_id": new_cal,
         "managed": bool(info.get("automatic")),
         "event_id": resp.get("event_id"),
         "result": result,
@@ -167,6 +243,16 @@ def push(cfg, state, ui: UI, target: str, reset: datetime, info: Dict[str, Any],
     if count is not None:
         state[target]["banked_resets"] = count
     save_state(state)
+    if old_cal is not None and old_cal != new_cal:
+        try:
+            webhook.call(
+                cfg["webhook_url"], cfg["secret"],
+                {"action": "delete", "key": target, "calendar_id": old_cal},
+                float(cfg.get("http_timeout_seconds", 30)),
+            )
+            log.info("%s deleted orphan event from previous calendar_id=%r", target, old_cal)
+        except webhook.WebhookError as exc:
+            log.warning("%s failed to clean up previous calendar_id=%r: %s", target, old_cal, exc)
     label = {"created": "已创建日程", "recreated": "原日程已被删除，已重新创建", "moved": "已移动原日程",
              "unchanged": "日历中已是该时间", "updated": "已更新日程内容"}.get(result, result)
     ui.info(f"{head}\n    ✓ {label}")
@@ -446,7 +532,8 @@ def cmd_status(args, cfg, ui: UI) -> int:
 
 def delete_target(cfg, state, ui: UI, n: str, dry_run: bool) -> int:
     spec = cfg["targets"][n]
-    payload = {"action": "delete", "key": n, "calendar_id": spec.get("calendar_id", cfg.get("calendar_id", ""))}
+    cal_id = state.get(n, {}).get("calendar_id", spec.get("calendar_id", cfg.get("calendar_id", "")))
+    payload = {"action": "delete", "key": n, "calendar_id": cal_id}
     if dry_run:
         ui.info(f"[{n}] [dry-run] 将删除日历事件：{json.dumps(payload, ensure_ascii=False)}")
         return 0
@@ -478,6 +565,143 @@ def cmd_ping(args, cfg, ui: UI) -> int:
         return 1
     print(f"✓ webhook OK — 日历：{resp.get('calendar')}（{resp.get('timezone')}）")
     return 0
+
+
+def cmd_doctor(args, cfg, ui: UI) -> int:
+    from . import wake
+
+    issues = 0
+    cfg_file = config_path()
+    if not cfg_file.exists():
+        ui.error(f"✗ 配置文件不存在：{cfg_file}（运行 qcal init）")
+        issues += 1
+    else:
+        if os.name == "posix":
+            mode = cfg_file.stat().st_mode & 0o077
+            if mode:
+                ui.info(f"⚠ 配置文件权限过宽 ({oct(cfg_file.stat().st_mode & 0o777)})，建议 chmod 600 {cfg_file}")
+        if not cfg.get("webhook_url") or not cfg.get("secret"):
+            ui.error("✗ webhook_url 或 secret 未配置")
+            issues += 1
+        else:
+            ui.info(f"✓ 配置：{cfg_file}")
+
+    ping_ok = False
+    if cfg.get("webhook_url") and cfg.get("secret"):
+        try:
+            resp = webhook.call(
+                cfg["webhook_url"], cfg["secret"],
+                {"action": "ping", "calendar_id": cfg.get("calendar_id", "")},
+                float(cfg.get("http_timeout_seconds", 30)),
+            )
+        except webhook.WebhookError as exc:
+            ui.error(f"✗ Webhook 连通性失败：{exc}")
+            issues += 1
+        else:
+            ping_ok = True
+            ui.info(f"✓ Webhook 正常 — 日历：{resp.get('calendar')}（{resp.get('timezone')}）")
+
+    state = load_state()
+    if ping_ok:
+        missing = []
+        verified_any = False
+        now = datetime.now(timezone.utc)
+        for name, st in state.items():
+            spec = cfg["targets"].get(name)
+            if not spec or not spec.get("enabled", True):
+                continue
+            cal_id = st.get("calendar_id", spec.get("calendar_id", cfg.get("calendar_id", "")))
+            try:
+                resp = webhook.call(
+                    cfg["webhook_url"], cfg["secret"],
+                    {"action": "get", "key": name, "calendar_id": cal_id},
+                    float(cfg.get("http_timeout_seconds", 30)),
+                )
+            except webhook.WebhookError as exc:
+                ui.error(f"✗ 远端日程检查失败 [{name}]：{exc}")
+                issues += 1
+                continue
+            if resp.get("result") == "found":
+                st["verified_at"] = to_utc_iso(now)
+                verified_any = True
+                ui.info(f"✓ 远端日程存在 [{name}]")
+            else:
+                ui.info(f"✗ 远端日程缺失 [{name}]")
+                missing.append(name)
+        if verified_any:
+            save_state(state)
+        if missing:
+            if args.heal:
+                auto_missing = [n for n in missing if cfg["targets"][n].get("source") != "manual"]
+                manual_missing = [n for n in missing if cfg["targets"][n].get("source") == "manual"]
+                with state_lock("sync"):
+                    if auto_missing:
+                        rc = cmd_sync(argparse.Namespace(targets=auto_missing, dry_run=False, force=True, snapshots={}),
+                                      cfg, ui)
+                        if rc != 0:
+                            issues += 1
+                    if manual_missing:
+                        manual_state = load_state()
+                        for name in manual_missing:
+                            st = manual_state.get(name, {})
+                            if st.get("reset") and from_iso(st["reset"]) > datetime.now(timezone.utc):
+                                res = push(cfg, manual_state, ui, name, from_iso(st["reset"]),
+                                           {"via": st.get("via", "manual")}, dry_run=False, force=True)
+                                if res == "error":
+                                    issues += 1
+                            else:
+                                ui.info(f"! 手动目标 [{name}] 上次记录时间已过期，跳过自动重建")
+            else:
+                issues += len(missing)
+                ui.info("  提示：运行 `qcal doctor --heal` 可自动重建缺失的日程")
+
+    try:
+        rules = wake.policies()
+        wake._load_history(state_dir() / "wake-state.json")
+    except (ConfigError, OSError) as exc:
+        ui.error(f"✗ 唤醒配置或状态异常：{exc}")
+        issues += 1
+    else:
+        enabled_wake = [n for n, p in rules.items() if p.get("enabled")]
+        ui.info(f"✓ 唤醒配置正常（已开启：{', '.join(enabled_wake) if enabled_wake else '无'}）")
+
+    for tool in ("codex", "agy", "claude"):
+        found = probes.find_bin(tool, cfg.get(tool + "_bin", ""))
+        ui.info(f"  CLI {tool:<6}: {found or '未找到'}")
+
+    if not args.no_probe:
+        results = collect_auto(cfg, ui, None)
+        for name, (w, err) in results.items():
+            if err:
+                ui.info(f"! 探测跳过 [{name}]：{err}")
+            elif w is None:
+                ui.info(f"✓ 探测正常 [{name}]（无待到期重置）")
+            else:
+                ui.info(f"✓ 探测正常 [{name}]：{w.detail.get('via')}")
+
+    log_path = state_dir() / "qcal.log"
+    if log_path.is_file():
+        try:
+            tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-50:]
+            errs = sum(1 for line in tail if " ERROR " in line)
+            if errs:
+                ui.info(f"⚠ 最近 50 条日志中有 {errs} 条 ERROR（查看 {log_path}）")
+            else:
+                ui.info("✓ 最近日志无 ERROR")
+        except OSError:
+            pass
+
+    if sys.platform.startswith("linux") and shutil.which("systemctl"):
+        try:
+            cp = subprocess.run(["systemctl", "--user", "is-active", "qcal.timer"],
+                                capture_output=True, text=True, timeout=5)
+            status = (cp.stdout or cp.stderr or "").strip() or "inactive"
+            icon = "✓" if cp.returncode == 0 else "⚠"
+            ui.info(f"{icon} systemd 定时器：{status}")
+        except (subprocess.SubprocessError, OSError):
+            pass
+
+    return 1 if issues else 0
 
 
 def cmd_init(args, cfg, ui: UI) -> int:
@@ -542,6 +766,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("ping", help="测试 webhook 连通性与密钥")
     s.set_defaults(func=cmd_ping)
+
+    s = sub.add_parser("doctor", help="检查配置、Webhook、远端日程和定时器状态")
+    s.add_argument("--heal", action="store_true", help="自动重建在日历中缺失的已同步日程")
+    s.add_argument("--no-probe", action="store_true", help="跳过探测各工具 CLI 额度")
+    s.set_defaults(func=cmd_doctor)
 
     s = sub.add_parser("init", help="生成本地配置文件（含随机密钥）")
     s.add_argument("--webhook-url")

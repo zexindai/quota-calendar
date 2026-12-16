@@ -20,7 +20,7 @@
 var TAG_KEY = 'qcal_key';
 var PROP_PREFIX = 'qcal_event:';
 var SEARCH_BACK_DAYS = 45;
-var SEARCH_AHEAD_DAYS = 60;
+var SEARCH_AHEAD_DAYS = 180;
 
 function doPost(e) {
   try {
@@ -79,7 +79,7 @@ function upsert_(cal, body) {
 
   var props = PropertiesService.getScriptProperties();
   var hadMapping = !!props.getProperty(PROP_PREFIX + cal.getId() + ':' + body.key);
-  var ev = findEvent_(cal, body.key);
+  var ev = findEvent_(cal, body.key, start);
   var result;
 
   if (!ev) {
@@ -115,7 +115,7 @@ function remove_(cal, body) {
 //  1) by the event id remembered in Script Properties (verified to still be live),
 //  2) otherwise by scanning a time window for events tagged with the key.
 // Any extra tagged duplicates found during the scan are removed.
-function findEvent_(cal, key) {
+function findEvent_(cal, key, targetDate) {
   var props = PropertiesService.getScriptProperties();
   var propName = PROP_PREFIX + cal.getId() + ':' + key;
   var id = props.getProperty(propName);
@@ -126,8 +126,14 @@ function findEvent_(cal, key) {
   }
 
   var now = new Date();
-  var from = new Date(now.getTime() - SEARCH_BACK_DAYS * 86400000);
-  var to = new Date(now.getTime() + SEARCH_AHEAD_DAYS * 86400000);
+  var fromMs = now.getTime() - SEARCH_BACK_DAYS * 86400000;
+  var toMs = now.getTime() + SEARCH_AHEAD_DAYS * 86400000;
+  if (targetDate instanceof Date && !isNaN(targetDate.getTime())) {
+    fromMs = Math.min(fromMs, targetDate.getTime() - 30 * 86400000);
+    toMs = Math.max(toMs, targetDate.getTime() + 30 * 86400000);
+  }
+  var from = new Date(fromMs);
+  var to = new Date(toMs);
   var tagged = cal.getEvents(from, to).filter(function (x) { return x.getTag(TAG_KEY) === key; });
   if (!tagged.length) return null;
   for (var i = 1; i < tagged.length; i++) {

@@ -38,6 +38,9 @@ DEFAULTS: Dict[str, Any] = {
     "color": "",                  # e.g. "PALE_BLUE", "11"; empty = calendar default
     "dedupe_tolerance_seconds": 120,
     "skip_when_unused": True,     # quota untouched => reset time floats; don't chase it
+    "event_language": "en",
+    "event_title_quota": "remaining",
+    "verify_interval_hours": 24,
     "http_timeout_seconds": 30,
     "probe_timeout_seconds": 45,
     "codex_bin": "",              # empty = auto-detect
@@ -82,6 +85,17 @@ DEFAULTS: Dict[str, Any] = {
 
 TOOLS = ("codex", "agy-claude", "agy-gemini", "claude")
 PERIODS = {"weekly": "", "five_hour": "-5h", "reset_expiry": "-expiry"}
+ZH_TITLES = {
+    "codex": "Codex 每周额度刷新",
+    "codex-5h": "Codex 5小时额度刷新",
+    "codex-expiry": "Codex 重置卡到期",
+    "agy-claude": "AGY Claude 每周额度刷新",
+    "agy-claude-5h": "AGY Claude 5小时额度刷新",
+    "agy-gemini": "AGY Gemini 每周额度刷新",
+    "agy-gemini-5h": "AGY Gemini 5小时额度刷新",
+    "claude": "Claude 每周额度刷新",
+    "claude-5h": "Claude 5小时额度刷新",
+}
 
 for _name in TOOLS:
     _base = DEFAULTS["targets"][_name]
@@ -174,7 +188,7 @@ def _toml_settings(data):
     for key, value in general.items():
         if type(value) is not type(DEFAULTS.get(key, "")):
             raise ConfigError(f"general.{key} 类型错误")
-        if type(value) is int and value < (0 if key == "dedupe_tolerance_seconds" else 1):
+        if type(value) is int and value < (0 if key in ("dedupe_tolerance_seconds", "verify_interval_hours") else 1):
             raise ConfigError(f"general.{key} 数值无效")
     aliases = data.get("aliases", {})
     if not isinstance(aliases, dict):
@@ -238,14 +252,29 @@ def apply_sync_settings(cfg, data, manual_claude=False):
 def load_config(*, sync=True) -> Dict[str, Any]:
     path = config_path()
     user = _read_file(path)
+    settings: Dict[str, Any] = {}
     if path.suffix.lower() == ".toml":
         user, settings = _toml_settings(user)
     elif sync:
         settings = _read_file(path.with_name("sync.json"))
+    explicit_titles = set()
+    for src in (user.get("targets"), settings.get("targets")):
+        if isinstance(src, dict):
+            explicit_titles.update(k for k, v in src.items() if isinstance(v, dict) and "title" in v)
     cfg = _merge(DEFAULTS, user)
     if sync:
         manual = (user.get("targets", {}).get("claude") or {}).get("source") == "manual"
         apply_sync_settings(cfg, settings, manual_claude=manual)
+    if cfg.get("event_language") not in ("en", "zh"):
+        raise ConfigError("general.event_language 必须为 'en' 或 'zh'")
+    if cfg.get("event_title_quota") not in ("remaining", "used", "off"):
+        raise ConfigError("general.event_title_quota 必须为 'remaining'、'used' 或 'off'")
+    if type(cfg.get("verify_interval_hours")) is not int or cfg["verify_interval_hours"] < 0:
+        raise ConfigError("general.verify_interval_hours 必须为非负整数")
+    if cfg["event_language"] == "zh":
+        for name, zh_title in ZH_TITLES.items():
+            if name in cfg["targets"] and name not in explicit_titles:
+                cfg["targets"][name]["title"] = zh_title
     # Environment overrides (handy for CI / secret managers).
     if os.environ.get("QCAL_WEBHOOK_URL"):
         cfg["webhook_url"] = os.environ["QCAL_WEBHOOK_URL"]

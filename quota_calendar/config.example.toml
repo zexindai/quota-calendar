@@ -4,6 +4,9 @@ timezone = ""                     # 留空跟随本机时区
 event_duration_minutes = 15
 dedupe_tolerance_seconds = 120
 skip_when_unused = true
+event_language = "en"             # 日程语言："en"（英文）或 "zh"（中文）
+event_title_quota = "remaining"   # 标题百分比："remaining"（剩余）、"used"（已用）或 "off"（不显示）
+verify_interval_hours = 24        # 定期核对远端日程是否被误删（小时），0 为关闭
 
 [google]
 webhook_url = "https://script.google.com/macros/s/XXXXXXXX/exec"

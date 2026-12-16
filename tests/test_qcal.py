@@ -5,6 +5,8 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
+import urllib.request
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -13,7 +15,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from quota_calendar import cli, probes  # noqa: E402
+from quota_calendar import cli, probes, webhook  # noqa: E402
 from quota_calendar.timeparse import TimeParseError, next_weekly, parse_when, round_minute  # noqa: E402
 
 CET = timezone(timedelta(hours=1))
@@ -164,7 +166,8 @@ class FakeAppsScript:
 
     def __init__(self, secret):
         self.secret = secret
-        self.events = {}      # key -> {"start","end","title"}
+        self.calendars = {"": {}}
+        self.events = self.calendars[""]
         self.calls = []
         self.pending = {}
 
@@ -175,14 +178,21 @@ class FakeAppsScript:
         if body["action"] == "ping":
             return {"ok": True, "result": "pong", "calendar": "Test", "timezone": "Europe/Berlin"}
         key = body["key"]
+        cal = self.calendars.setdefault(body.get("calendar_id", ""), {})
+        if body["action"] == "get":
+            ev = cal.get(key)
+            return ({"ok": True, "result": "found", "event_id": f"id-{key}", "start": ev["start"],
+                     "end": ev["end"], "title": ev["title"]} if ev else {"ok": True, "result": "absent"})
         if body["action"] == "delete":
-            return {"ok": True, "result": "deleted" if self.events.pop(key, None) else "absent"}
-        ev = self.events.get(key)
+            return {"ok": True, "result": "deleted" if cal.pop(key, None) else "absent"}
+        ev = cal.get(key)
         if ev is None:
-            self.events[key] = {"start": body["start"], "end": body["end"], "title": body["title"]}
+            cal[key] = {"start": body["start"], "end": body["end"], "title": body["title"],
+                        "description": body.get("description", "")}
             return {"ok": True, "result": "created", "event_id": f"id-{key}"}
         moved = ev["start"] != body["start"]
-        ev.update(start=body["start"], end=body["end"], title=body["title"])
+        ev.update(start=body["start"], end=body["end"], title=body["title"],
+                  description=body.get("description", ""))
         return {"ok": True, "result": "moved" if moved else "unchanged", "event_id": f"id-{key}"}
 
 
@@ -307,8 +317,8 @@ class CliFlowTests(unittest.TestCase):
             rc, out, _ = self.run_cli("sync")
             self.assertEqual(rc, 0)
             self.assertEqual(set(self.fake.events), {"codex", "agy-claude"})  # gemini unused -> skipped
-            self.assertEqual(self.fake.events["codex"]["title"], "Codex Weekly Reset")
-            self.assertEqual(self.fake.events["agy-claude"]["title"], "AGY Claude Weekly Reset")
+            self.assertEqual(self.fake.events["codex"]["title"], "Codex Weekly Reset (37% left)")
+            self.assertEqual(self.fake.events["agy-claude"]["title"], "AGY Claude Weekly Reset (45% left)")
             self.assertIn("尚未使用", out)
             n = len(self.fake.calls)
 
@@ -332,7 +342,7 @@ class CliFlowTests(unittest.TestCase):
         short = probes.Window(datetime.now(timezone.utc) + timedelta(hours=3), 34)
         with self.patch_probes(codex={"weekly": self.codex_w, "five_hour": short}):
             self.run_cli("sync")
-            self.assertEqual(self.fake.events["codex-5h"]["title"], "Codex 5h Reset")
+            self.assertEqual(self.fake.events["codex-5h"]["title"], "Codex 5h Reset (66% left)")
             self.assertEqual(self.fake.calls[-1]["reminders"], [])
             self.assertIn("Quota: 5h", self.fake.calls[-1]["description"])
             self.fake.calls.clear()
@@ -344,7 +354,7 @@ class CliFlowTests(unittest.TestCase):
             self.run_cli("sync")
             self.assertEqual(len(self.fake.calls), 1)
             self.assertEqual(self.fake.calls[0]["reminders"], [30])
-            self.assertEqual(self.fake.events["codex-5h"]["title"], "Short")
+            self.assertEqual(self.fake.events["codex-5h"]["title"], "Short (66% left)")
             settings["sync"]["codex"]["five_hour"] = False
             path.write_text(json.dumps(settings))
             self.assertIn("将删除", self.run_cli("sync", "--dry-run")[1])
@@ -475,7 +485,8 @@ class CliFlowTests(unittest.TestCase):
             self.assertIn("Usage at Sync: 0%", self.fake.calls[-1]["description"])
             capture(estimated, 50)
             self.run_cli("sync", "claude")
-            self.assertEqual(len(self.fake.calls), 2)
+            self.assertEqual(len(self.fake.calls), 3)
+            self.assertEqual(self.fake.events["claude"]["title"], "Claude Weekly Reset (50% left)")
             capture(estimated + timedelta(hours=1), 55)
             self.assertIn("已移动", self.run_cli("sync", "claude")[1])
             self.assertIn("Usage at Sync: 55%", self.fake.calls[-1]["description"])
@@ -620,6 +631,176 @@ class CliFlowTests(unittest.TestCase):
             self.assertEqual(self.run_cli("run")[0], 0)
             prompt.assert_called_once()
             self.assertEqual(self.fake.events["codex"]["start"], expected_start)
+
+    def test_title_quota_and_language_switches(self):
+        cfg_path = Path(os.environ["QCAL_CONFIG"])
+        with self.patch_probes():
+            self.assertEqual(self.run_cli("sync", "codex")[0], 0)
+        self.assertEqual(self.fake.events["codex"]["title"], "Codex Weekly Reset (37% left)")
+
+        # Usage change updates title when remaining/used mode is active.
+        self.codex_w.used_percent = 50
+        with self.patch_probes():
+            self.assertEqual(self.run_cli("sync", "codex")[0], 0)
+        self.assertEqual(self.fake.events["codex"]["title"], "Codex Weekly Reset (50% left)")
+
+        # Switch to "used".
+        cfg = json.loads(cfg_path.read_text())
+        cfg["event_title_quota"] = "used"
+        cfg_path.write_text(json.dumps(cfg))
+        with self.patch_probes():
+            self.assertEqual(self.run_cli("sync", "codex")[0], 0)
+        self.assertEqual(self.fake.events["codex"]["title"], "Codex Weekly Reset (50% used)")
+
+        # Switch to "off": hides % and skips usage-only changes.
+        cfg["event_title_quota"] = "off"
+        cfg_path.write_text(json.dumps(cfg))
+        with self.patch_probes():
+            self.assertEqual(self.run_cli("sync", "codex")[0], 0)
+        self.assertEqual(self.fake.events["codex"]["title"], "Codex Weekly Reset")
+        calls = len(self.fake.calls)
+        self.codex_w.used_percent = 80
+        with self.patch_probes():
+            self.assertEqual(self.run_cli("sync", "codex")[0], 0)
+        self.assertEqual(len(self.fake.calls), calls)
+
+        # Switch to Chinese + remaining (via TOML to also test ZH_TITLES).
+        toml_path = cfg_path.with_suffix(".toml")
+        toml_path.write_text(f"""
+[general]
+event_language = "zh"
+event_title_quota = "remaining"
+[google]
+webhook_url = {json.dumps(cfg["webhook_url"])}
+secret = "s3cret"
+""")
+        self.codex_w.detail.update(banked_resets=1, next_expiry_utc=self.codex_w.reset.isoformat())
+        with mock.patch.dict(os.environ, {"QCAL_CONFIG": str(toml_path)}):
+            with self.patch_probes():
+                self.assertEqual(self.run_cli("sync", "codex")[0], 0)
+            self.assertEqual(self.fake.events["codex"]["title"], "Codex 每周额度刷新（剩余 20%）")
+            self.assertIn("同步时额度：剩余 20%（已用 80%）", self.fake.events["codex"]["description"])
+            self.assertIn("可用重置 1 次", self.fake.events["codex"]["description"])
+            self.assertEqual(self.fake.events["codex-expiry"]["title"], "Codex 重置卡到期")
+            self.assertIn("可用重置次数：1", self.fake.events["codex-expiry"]["description"])
+            self.assertEqual(self.run_cli("set", "claude", "+2d")[0], 0)
+            self.assertEqual(self.fake.events["claude"]["title"], "Claude 每周额度刷新")
+            self.assertIn("同步时额度：暂无", self.fake.events["claude"]["description"])
+
+    def test_calendar_id_switch_deletes_orphan(self):
+        cfg_path = Path(os.environ["QCAL_CONFIG"])
+        with self.patch_probes():
+            self.assertEqual(self.run_cli("sync", "codex")[0], 0)
+        self.assertIn("codex", self.fake.calendars[""])
+
+        cfg = json.loads(cfg_path.read_text())
+        cfg["calendar_id"] = "work@group.calendar.google.com"
+        cfg_path.write_text(json.dumps(cfg))
+        with self.patch_probes():
+            rc, out, _ = self.run_cli("sync", "codex", "--dry-run")
+        self.assertEqual(rc, 0)
+        self.assertIn("删除旧日历事件", out)
+        self.assertIn("codex", self.fake.calendars[""])
+
+        with self.patch_probes():
+            self.assertEqual(self.run_cli("sync", "codex")[0], 0)
+        self.assertIn("codex", self.fake.calendars["work@group.calendar.google.com"])
+        self.assertNotIn("codex", self.fake.calendars[""])
+        self.assertEqual(self.run_cli("delete", "codex")[0], 0)
+        self.assertNotIn("codex", self.fake.calendars["work@group.calendar.google.com"])
+
+    def test_periodic_remote_verify_self_heals(self):
+        with self.patch_probes():
+            self.assertEqual(self.run_cli("sync", "codex")[0], 0)
+        state_file = Path(os.environ["QCAL_STATE"])
+        old_ts = (datetime.now(timezone.utc) - timedelta(hours=25)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        st = json.loads(state_file.read_text())
+        st["codex"]["synced_at"] = old_ts
+        st["codex"]["verified_at"] = old_ts
+        state_file.write_text(json.dumps(st))
+
+        # Found remotely -> refreshes verified_at without calling upsert.
+        with self.patch_probes():
+            self.assertEqual(self.run_cli("sync", "codex")[0], 0)
+        self.assertEqual(self.fake.calls[-1]["action"], "get")
+        st = json.loads(state_file.read_text())
+        self.assertNotEqual(st["codex"]["verified_at"], old_ts)
+
+        # Absent remotely -> recreates via upsert.
+        st["codex"]["verified_at"] = old_ts
+        state_file.write_text(json.dumps(st))
+        self.fake.events.pop("codex")
+        with self.patch_probes():
+            rc, out, _ = self.run_cli("sync", "codex")
+        self.assertEqual(rc, 0)
+        self.assertIn("原日程已被删除", out)
+        self.assertIn("codex", self.fake.events)
+
+    def test_webhook_retries_transient_errors_only(self):
+        url = f"http://127.0.0.1:{self.srv.server_port}/exec"
+        real_open = urllib.request.urlopen
+
+        def make_flaky(first_exc):
+            seen = []
+
+            def _open(req, *a, **kw):
+                seen.append(req)
+                if len(seen) == 1:
+                    raise first_exc
+                return real_open(req, *a, **kw)
+            return _open, seen
+
+        with mock.patch("quota_calendar.webhook.time.sleep") as sleep:
+            flaky503, seen503 = make_flaky(urllib.error.HTTPError(url, 503, "Service Unavailable", {}, None))
+            with mock.patch("quota_calendar.webhook.urllib.request.urlopen", side_effect=flaky503):
+                resp = webhook.call(url, "s3cret", {"action": "ping"})
+            self.assertEqual(resp["result"], "pong")
+            self.assertEqual(len(seen503), 2)
+            sleep.assert_called_once()
+
+            sleep.reset_mock()
+            flaky_url, seen_url = make_flaky(urllib.error.URLError("temp"))
+            with mock.patch("quota_calendar.webhook.urllib.request.urlopen", side_effect=flaky_url):
+                resp = webhook.call(url, "s3cret", {"action": "ping"})
+            self.assertEqual(resp["result"], "pong")
+            self.assertEqual(len(seen_url), 2)
+            sleep.assert_called_once()
+
+            sleep.reset_mock()
+            err404 = urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+            with mock.patch("quota_calendar.webhook.urllib.request.urlopen", side_effect=err404):
+                with self.assertRaises(webhook.WebhookError):
+                    webhook.call(url, "s3cret", {"action": "ping"})
+            sleep.assert_not_called()
+
+            with self.assertRaises(webhook.WebhookError):
+                webhook.call(url, "wrong", {"action": "ping"})
+            sleep.assert_not_called()
+
+    def test_doctor_and_heal(self):
+        with self.patch_probes():
+            self.assertEqual(self.run_cli("sync", "codex")[0], 0)
+        self.assertEqual(self.run_cli("set", "claude", "+3d")[0], 0)
+        with self.patch_probes():
+            rc, out, _ = self.run_cli("doctor", "--no-probe")
+        self.assertEqual(rc, 0)
+        self.assertIn("远端日程存在 [codex]", out)
+        self.assertIn("远端日程存在 [claude]", out)
+
+        # Simulate remote deletion of both auto and manual events.
+        self.fake.events.pop("codex")
+        self.fake.events.pop("claude")
+        with self.patch_probes():
+            rc, out, _ = self.run_cli("doctor", "--no-probe")
+        self.assertEqual(rc, 1)
+        self.assertIn("远端日程缺失 [codex]", out)
+        self.assertIn("远端日程缺失 [claude]", out)
+
+        with self.patch_probes():
+            rc, out, _ = self.run_cli("doctor", "--heal", "--no-probe")
+        self.assertEqual(rc, 0)
+        self.assertIn("codex", self.fake.events)
+        self.assertIn("claude", self.fake.events)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- macOS LaunchAgent template for quota-calendar.
+     Replace YOUR_USERNAME with your macOS username (or full paths to qcal),
+     copy to ~/Library/LaunchAgents/com.quota-calendar.qcal.plist, and load with:
+       launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.quota-calendar.qcal.plist
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.quota-calendar.qcal</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/YOUR_USERNAME/.local/bin/qcal</string>
+    <string>--quiet</string>
+    <string>run</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/Users/YOUR_USERNAME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>StartInterval</key>
+  <integer>1800</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/Users/YOUR_USERNAME/.local/state/quota-calendar/launchd.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/YOUR_USERNAME/.local/state/quota-calendar/launchd.err.log</string>
+</dict>
+</plist>

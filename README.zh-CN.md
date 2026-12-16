@@ -94,6 +94,9 @@ reminder_minutes = [15]
 
 - 提醒时间以分钟为单位，`[]` 表示关闭提醒。每条日程都可以单独设置 `title`、`color`、`event_duration_minutes`、`calendar_id` 和 `reminder_minutes`。
 - 在 `[general]` 中将 `timezone` 设为 `Europe/Paris` 等时区名称，留空则使用系统时区。日程默认持续 15 分钟。
+- 在 `[general]` 中设置 `event_language`（`"en"` 默认英文，或 `"zh"` 中文）可切换默认日程标题和备注语言（若 `[targets.<name>]` 单独写了 `title`，仍以手动标题为准）。
+- 在 `[general]` 中设置 `event_title_quota`（`"remaining"` 默认显示剩余百分比、`"used"` 显示已用百分比、`"off"` 不显示）可控制是否在日程标题里附带额度百分比。
+- 在 `[general]` 中设置 `verify_interval_hours`（默认 `24` 小时，`0` 关闭）可定期向远端核对已同步的日程是否被误删，缺失时自动重建。
 - **关闭某个窗口**时，将对应开关设为 `false`。下次完整同步会删除本地有自动同步记录的对应日程。可先运行 `qcal sync --dry-run` 检查待删除项。
 - 可通过 `QCAL_CONFIG` 指定其他 TOML 文件。`QCAL_WEBHOOK_URL` 和 `QCAL_SECRET` 可覆盖文件中的值。
 
@@ -140,6 +143,8 @@ schedule = "Fri 02:00 Europe/Paris"
 | 刷新时间未变时恢复被误删的日程 | `qcal sync agy-claude --force` |
 | 预览删除日程 | `qcal delete codex-5h --dry-run` |
 | 查看配置路径和上次同步时间 | `qcal status` |
+| 检查配置、Webhook、远端日程与探测状态 | `qcal doctor` |
+| 自动重建日历中被误删的已同步日程 | `qcal doctor --heal` |
 
 去掉 `--dry-run` 即可执行预览的操作。如果目标仍开启自动同步，后续同步可能覆盖手动设置的时间，或重新创建已删除的日程。
 
@@ -162,6 +167,13 @@ systemctl --user list-timers qcal.timer
 
 ```cron
 */30 * * * * PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin $HOME/.local/bin/qcal --quiet run
+```
+
+**macOS** 用户可替换 `contrib/com.quota-calendar.qcal.plist` 中的用户名路径后使用 `launchd` 定时运行：
+
+```bash
+cp contrib/com.quota-calendar.qcal.plist ~/Library/LaunchAgents/
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.quota-calendar.qcal.plist
 ```
 
 ## 可选的自动唤醒

@@ -124,10 +124,31 @@ enabled = false
 
     def test_reject_config_typos(self):
         for text in ('[generall]', '[sync.codex]\nweekly = "false"', '[google]\nsecrett = "x"',
-                     '[google]\nsecret = 42', '[general]\nevent_duration_minutes = 0'):
+                     '[google]\nsecret = 42', '[general]\nevent_duration_minutes = 0',
+                     '[general]\nevent_language = "fr"', '[general]\nevent_title_quota = "pct"',
+                     '[general]\nverify_interval_hours = -1', '[general]\nverify_interval_hours = false'):
             self.path.write_text(text)
             with self.assertRaises(config.ConfigError):
                 config.load_config()
         self.path.write_text('[wake.targets.codex]\nenabled = "false"')
         with self.assertRaises(config.ConfigError):
             wake.policies()
+
+    def test_event_display_and_verify_options(self):
+        self.path.write_text("""
+[general]
+event_language = "zh"
+event_title_quota = "used"
+verify_interval_hours = 0
+
+[targets.codex]
+title = "My Codex"
+""")
+        cfg = config.load_config()
+        self.assertEqual(cfg["event_language"], "zh")
+        self.assertEqual(cfg["event_title_quota"], "used")
+        self.assertEqual(cfg["verify_interval_hours"], 0)
+        self.assertEqual(cfg["targets"]["codex"]["title"], "My Codex")
+        self.assertEqual(cfg["targets"]["agy-gemini"]["title"], "AGY Gemini 每周额度刷新")
+        self.path.write_text('[general]\nevent_title_quota = "off"\n')
+        self.assertEqual(config.load_config()["event_title_quota"], "off")

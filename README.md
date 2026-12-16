@@ -94,6 +94,9 @@ reminder_minutes = [15]
 
 - Reminder values are minutes before the event. Use `[]` for no reminders. A target can override `title`, `color`, `event_duration_minutes`, `calendar_id`, and `reminder_minutes`.
 - Set `[general]` → `timezone` to a name such as `Europe/Paris`, or leave it empty to use local time. Events last 15 minutes by default.
+- Set `[general]` → `event_language` to `"en"` (default) or `"zh"` to switch default event titles and descriptions between English and Chinese (explicit `[targets.<name>]` `title` overrides still win).
+- Set `[general]` → `event_title_quota` to `"remaining"` (default, appends e.g. `(60% left)`), `"used"` (`(40% used)`), or `"off"` to omit quota percentage from event titles.
+- Set `[general]` → `verify_interval_hours` (default `24`, `0` disables) to periodically check that synced events still exist in Calendar and recreate deleted ones automatically.
 - **Turning a window off** with `false` removes its automatically managed event on the next full sync if there is a local sync record. Preview removals with `qcal sync --dry-run`.
 - Use `QCAL_CONFIG` to select a different TOML file. `QCAL_WEBHOOK_URL` and `QCAL_SECRET` override the values in the file.
 
@@ -140,6 +143,8 @@ Use `source = "weekly"` for a fixed schedule or `source = "manual"` for manual e
 | Restore a deleted event when the reset time is unchanged | `qcal sync agy-claude --force` |
 | Preview a deletion | `qcal delete codex-5h --dry-run` |
 | Check configuration paths and last sync times | `qcal status` |
+| Verify config, webhook, remote events, and probes | `qcal doctor` |
+| Recreate missing remote events automatically | `qcal doctor --heal` |
 
 Remove `--dry-run` to apply a previewed change. A later automatic sync can replace a manual time or recreate a deleted event if the target stays enabled.
 
@@ -162,6 +167,13 @@ For **cron**, add the following line with `crontab -e`. Wake checks run only at 
 
 ```cron
 */30 * * * * PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin $HOME/.local/bin/qcal --quiet run
+```
+
+On **macOS**, edit the placeholder paths in `contrib/com.quota-calendar.qcal.plist` and load it into `launchd`:
+
+```bash
+cp contrib/com.quota-calendar.qcal.plist ~/Library/LaunchAgents/
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.quota-calendar.qcal.plist
 ```
 
 ## Optional wake-ups

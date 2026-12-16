@@ -42,7 +42,14 @@ function makeEnv() {
   vm.createContext(ctx);
   vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'apps_script', 'Code.gs'), 'utf8'), ctx);
   const post = body => JSON.parse(ctx.doPost({ postData: { contents: JSON.stringify(body) } }).s);
-  return { post, all, live: () => all.filter(x => !x.deleted) };
+  return {
+    post,
+    all,
+    live: () => all.filter(x => !x.deleted),
+    clearProps: () => {
+      for (const k of Object.keys(props)) if (k !== 'QCAL_SECRET') delete props[k];
+    },
+  };
 }
 
 const t0 = Date.now() + 5 * 86400000;
@@ -82,4 +89,16 @@ assert.strictEqual(env.post({ secret: 'sek', action: 'delete', key: 'codex' }).r
 assert.strictEqual(env.live().length, 1);
 assert.strictEqual(env.post({ secret: 'sek', action: 'upsert', key: 'bad key!', start: iso(t0) }).error, 'invalid key');
 assert.ok(env.post({ secret: 'sek', action: 'upsert', key: 'x', start: 'nope' }).error.includes('invalid start'));
+
+// Widened search window (>60d ahead) + get action.
+const far = Date.now() + 250 * 86400000;
+const farCreated = up(env, far, { key: 'codex-expiry', title: 'Codex Reset Expiry' });
+assert.strictEqual(farCreated.result, 'created');
+assert.strictEqual(env.post({ secret: 'sek', action: 'get', key: 'codex-expiry' }).result, 'found');
+assert.strictEqual(env.post({ secret: 'sek', action: 'get', key: 'missing' }).result, 'absent');
+env.clearProps();
+const farMoved = up(env, far + 3600000, { key: 'codex-expiry', title: 'Codex Reset Expiry' });
+assert.strictEqual(farMoved.result, 'moved');
+assert.strictEqual(farMoved.event_id, farCreated.event_id);
+
 console.log('Code.gs harness: all assertions passed');
