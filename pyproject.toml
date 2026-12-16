@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "quota-calendar"
 version = "0.1.0"
-description = "将 Codex、Claude Code 和 Antigravity 的每周和 5 小时额度刷新时间同步到 Google 日历，支持提醒和可选的自动唤醒。 | Sync weekly and 5-hour quota resets for Codex, Claude Code, and Antigravity to Google Calendar, with reminders and optional wake-ups."
+description = "将 Codex、Claude Code 和 Antigravity 的每周和 5 小时额度刷新时间同步到 Google、Outlook 和 Apple 日历，支持提醒和可选的自动唤醒。 | Sync weekly and 5-hour quota resets for Codex, Claude Code, and Antigravity to Google, Outlook, and Apple Calendar, with reminders and optional wake-ups."
 requires-python = ">=3.10"
 dependencies = ["tomli>=1.1; python_version < '3.11'"]
 

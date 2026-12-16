@@ -24,7 +24,7 @@
 
 ## 快速上手
 
-推荐使用 Python 3.11 或更高版本。准备一个能访问 Google Calendar 的 Google 账号，在使用 AI 工具的机器上执行以下命令。需要自动探测哪些工具，就先登录对应的 CLI。也可以直接手动输入刷新时间。
+支持 Python 3.10+（3.11+ 零外部依赖，3.10 需安装 `tomli`），并至少准备一个受支持的日历（Google、Outlook 或 macOS Apple 日历）。在使用 AI 工具的机器上执行以下命令。需要自动探测哪些工具，就先登录对应的 CLI。也可以直接手动输入刷新时间。
 
 ### 1. 安装并预览
 
@@ -42,7 +42,7 @@ qcal sync --dry-run
 
 如果新终端找不到 `qcal`，将上面的 `export` 命令加入 Shell 启动文件。使用软链接时请保留仓库目录及其路径。也可以在仓库根目录运行 `pipx install .` 安装。
 
-`qcal init` 会创建 `~/.config/quota-calendar/config.toml` 并打印随机密钥 **QCAL_SECRET**。下一步需要用到它。连接日历前就能探测额度和预览变更。使用独立 Claude Code 时，请先[接入状态栏](#claude-code)。
+`qcal init` 会创建 `~/.config/quota-calendar/config.toml` 并打印随机密钥 **QCAL_SECRET**（若使用方案 A 的 Google 日历会在下一步用到）。连接日历前就能探测额度和预览变更。使用独立 Claude Code 时，请先[接入状态栏](#claude-code)。
 
 ### 2. 连接日历后端
 
@@ -169,12 +169,13 @@ schedule = "Fri 02:00 Europe/Paris"
 | 预览全部日历变更 | `qcal sync --dry-run` |
 | 同步所有已开启的日程 | `qcal sync` |
 | 只同步指定日历后端（`google`/`outlook`/`apple`） | `qcal sync --backend outlook` |
+| 授权登录 Outlook 日历（Microsoft Graph 设备码） | `qcal auth outlook` |
 | 用倒计时设置刷新时间 | `qcal set agy +6d12h` |
 | 预览指定的本地时间 | `qcal set claude "2030-12-21 15:00" --dry-run` |
 | 刷新时间未变时恢复被误删的日程 | `qcal sync agy-claude --force` |
 | 预览删除日程 | `qcal delete codex-5h --dry-run` |
 | 查看配置路径和上次同步时间 | `qcal status` |
-| 检查配置、Webhook、远端日程与探测状态 | `qcal doctor` |
+| 检查配置、已启用日历后端、远端日程与探测状态 | `qcal doctor` |
 | 自动重建日历中被误删的已同步日程 | `qcal doctor --heal` |
 
 去掉 `--dry-run` 即可执行预览的操作。如果目标仍开启自动同步，后续同步可能覆盖手动设置的时间，或重新创建已删除的日程。
@@ -246,7 +247,7 @@ model = "auto"
 
 | 现象 | 处理方式 |
 | --- | --- |
-| `qcal ping` 失败 | 核对部署后以 `/exec` 结尾的网址、Web 应用访问权限和脚本属性中的 `QCAL_SECRET`。 |
+| `qcal ping` 失败 | **Google**：核对 `/exec` 网址、Web 应用访问权限和脚本属性 `QCAL_SECRET`；**Outlook**：核对 `client_id`、`Calendars.ReadWrite` 与 `offline_access` 权限，必要时重新运行 `qcal auth outlook`；**Apple**：检查 macOS「日历」自动化授权与 `calendar_name`。 |
 | 某个工具被跳过 | 运行 `qcal probe <目标>`，确认 CLI 已安装并登录。未使用且刷新时间仍在变化的额度默认跳过。 |
 | 日程备注中的使用率没有更新 | **Usage at Sync** 记录的是写入时的使用率。运行 `qcal probe` 查看最近可用数据，或用 `qcal sync <目标> --force` 刷新备注。 |
-| 定时任务找不到 CLI | 在 `[general]` 中设置 `codex_bin`、`agy_bin` 或 `claude_bin` 的绝对路径。查看 `journalctl --user -u qcal.service` 和 `~/.local/state/quota-calendar/qcal.log`。 |
+| 定时任务找不到 CLI | 在 `[general]` 中设置 `codex_bin`、`agy_bin` 或 `claude_bin` 的绝对路径。Linux 查看 `journalctl --user -u qcal.service`，macOS 检查 `launchd` plist 的 `PATH` 和日志，同时查看 `~/.local/state/quota-calendar/qcal.log`。 |

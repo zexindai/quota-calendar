@@ -24,7 +24,7 @@ Weekly events are on by default. You can also track 5-hour windows, get reminder
 
 ## Quick start
 
-Use Python 3.11+ and a Google account with Calendar access. Run these commands on the machine where you use your AI tools. Sign in to the CLIs you want to track. You can also enter reset times manually.
+Use Python 3.10+ (Python 3.11+ has zero third-party dependencies; Python 3.10 uses `tomli`) and at least one supported calendar (Google, Outlook, or macOS Apple Calendar). Run these commands on the machine where you use your AI tools. Sign in to the CLIs you want to track. You can also enter reset times manually.
 
 ### 1. Install and preview
 
@@ -42,7 +42,7 @@ qcal sync --dry-run
 
 Add the `export` line to your shell profile if needed. Keep the checkout in place when using the symlink. Alternatively, run `pipx install .` from the checkout.
 
-`qcal init` creates `~/.config/quota-calendar/config.toml` and prints a random **QCAL_SECRET**. Keep it for step 2. You can probe quotas and preview changes before connecting a calendar. For standalone Claude Code, [connect the status line](#claude-code) first.
+`qcal init` creates `~/.config/quota-calendar/config.toml` and prints a random **QCAL_SECRET** (needed for Option A: Google Calendar). You can probe quotas and preview changes before connecting a calendar. For standalone Claude Code, [connect the status line](#claude-code) first.
 
 ### 2. Connect a calendar backend
 
@@ -169,12 +169,13 @@ Use `source = "weekly"` for a fixed schedule or `source = "manual"` for manual e
 | Preview all changes | `qcal sync --dry-run` |
 | Sync all enabled events | `qcal sync` |
 | Target one calendar backend (`google`/`outlook`/`apple`) | `qcal sync --backend outlook` |
+| Authorize Outlook Calendar (Microsoft Graph) | `qcal auth outlook` |
 | Set a countdown | `qcal set agy +6d12h` |
 | Preview an absolute local time | `qcal set claude "2030-12-21 15:00" --dry-run` |
 | Restore a deleted event when the reset time is unchanged | `qcal sync agy-claude --force` |
 | Preview a deletion | `qcal delete codex-5h --dry-run` |
 | Check configuration paths and last sync times | `qcal status` |
-| Verify config, webhook, remote events, and probes | `qcal doctor` |
+| Verify config, enabled backends, remote events, and probes | `qcal doctor` |
 | Recreate missing remote events automatically | `qcal doctor --heal` |
 
 Remove `--dry-run` to apply a previewed change. A later automatic sync can replace a manual time or recreate a deleted event if the target stays enabled.
@@ -246,7 +247,7 @@ Use `qcal run --dry-run` to preview both stages, `qcal wake` to check enabled wa
 
 | Symptom | What to check |
 | --- | --- |
-| `qcal ping` fails | Check the deployed `/exec` URL, web app access, and the matching `QCAL_SECRET` script property. |
+| `qcal ping` fails | **Google**: check the deployed `/exec` URL, web app access, and matching `QCAL_SECRET` script property. **Outlook**: verify `client_id`, `Calendars.ReadWrite` + `offline_access` permissions, and re-run `qcal auth outlook`. **Apple**: approve macOS Calendar automation permission and verify `calendar_name`. |
 | A tool is skipped | Run `qcal probe <target>`. Check CLI login and availability. Unused quotas with moving reset times are skipped by default. |
 | Usage in Calendar looks stale | **Usage at Sync** is a snapshot. Use `qcal probe` for the latest available values or `qcal sync <target> --force` to refresh the event. |
-| The timer cannot find a CLI | Set the absolute `codex_bin`, `agy_bin`, or `claude_bin` path under `[general]`. Check `journalctl --user -u qcal.service` and `~/.local/state/quota-calendar/qcal.log`. |
+| The timer cannot find a CLI | Set the absolute `codex_bin`, `agy_bin`, or `claude_bin` path under `[general]`. On Linux check `journalctl --user -u qcal.service`; on macOS check your `launchd` plist `PATH` and logs; also check `~/.local/state/quota-calendar/qcal.log`. |
