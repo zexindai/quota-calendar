@@ -175,16 +175,29 @@ def read_wake_settings():
     return {"defaults": section, "targets": targets}
 
 
+def _validate_backend_section(section, allowed, name):
+    check_keys(section, allowed, name)
+    for key, value in section.items():
+        if key == "enabled":
+            if type(value) is not bool:
+                raise ConfigError(f"{name}.enabled 必须为布尔值")
+        elif not isinstance(value, str):
+            raise ConfigError(f"{name}.{key} 必须是字符串")
+
+
 def _toml_settings(data):
     """Translate the public TOML tables to the same settings used by the CLI."""
-    check_keys(data, ("general", "google", "aliases", "sync", "reminders", "targets", "wake"), "config.toml")
-    general, google = data.get("general", {}), data.get("google", {})
-    check_keys(google, ("webhook_url", "secret", "calendar_id"), "google")
+    check_keys(data, ("general", "google", "outlook", "apple", "aliases", "sync", "reminders", "targets", "wake"),
+               "config.toml")
+    general = data.get("general", {})
+    google = data.get("google", {})
+    outlook = data.get("outlook", {})
+    apple = data.get("apple", {})
+    _validate_backend_section(google, ("enabled", "webhook_url", "secret", "calendar_id"), "google")
+    _validate_backend_section(outlook, ("enabled", "client_id", "tenant", "calendar_id"), "outlook")
+    _validate_backend_section(apple, ("enabled", "calendar_name", "calendar_id"), "apple")
     check_keys(general, (set(DEFAULTS) - {"webhook_url", "secret", "calendar_id", "targets", "aliases"})
                | {"claude_bin"}, "general")
-    for key, value in google.items():
-        if not isinstance(value, str):
-            raise ConfigError(f"google.{key} 必须是字符串")
     for key, value in general.items():
         if type(value) is not type(DEFAULTS.get(key, "")):
             raise ConfigError(f"general.{key} 类型错误")
@@ -196,7 +209,9 @@ def _toml_settings(data):
     for key, value in aliases.items():
         if not isinstance(value, str) and not (isinstance(value, list) and all(isinstance(v, str) for v in value)):
             raise ConfigError(f"aliases.{key} 必须是目标名或目标名列表")
-    user = {**general, **google, "aliases": aliases, "targets": {}}
+    google_top = {k: google[k] for k in ("webhook_url", "secret", "calendar_id") if k in google}
+    user = {**general, **google_top, "aliases": aliases, "targets": {},
+            "_backends": {"google": google, "outlook": outlook, "apple": apple}}
     settings = {key: data[key] for key in ("sync", "reminders", "targets") if key in data}
     switches = settings.get("sync", {})
     if isinstance(switches, dict) and isinstance(switches.get("claude"), dict):
@@ -236,7 +251,7 @@ def apply_sync_settings(cfg, data, manual_claude=False):
             spec["reminder_minutes"] = reminders[period]
         override = overrides.get(name, {})
         check_keys(override, ("title", "reminder_minutes", "color", "event_duration_minutes",
-                              "calendar_id", "bucket"), name)
+                              "calendar_id", "outlook_calendar_id", "apple_calendar_id", "bucket"), name)
         spec.update(override)
         if "title" in override and (not isinstance(spec["title"], str) or not spec["title"].strip()):
             raise ConfigError(f"{name}.title 无效")
@@ -261,6 +276,13 @@ def load_config(*, sync=True) -> Dict[str, Any]:
     for src in (user.get("targets"), settings.get("targets")):
         if isinstance(src, dict):
             explicit_titles.update(k for k, v in src.items() if isinstance(v, dict) and "title" in v)
+    backends_raw = user.pop("_backends", None)
+    if backends_raw is None:
+        backends_raw = {
+            "google": user.get("google") if isinstance(user.get("google"), dict) else {},
+            "outlook": user.get("outlook") if isinstance(user.get("outlook"), dict) else {},
+            "apple": user.get("apple") if isinstance(user.get("apple"), dict) else {},
+        }
     cfg = _merge(DEFAULTS, user)
     if sync:
         manual = (user.get("targets", {}).get("claude") or {}).get("source") == "manual"
@@ -280,6 +302,27 @@ def load_config(*, sync=True) -> Dict[str, Any]:
         cfg["webhook_url"] = os.environ["QCAL_WEBHOOK_URL"]
     if os.environ.get("QCAL_SECRET"):
         cfg["secret"] = os.environ["QCAL_SECRET"]
+    g_sec = backends_raw.get("google") or {}
+    o_sec = backends_raw.get("outlook") or {}
+    a_sec = backends_raw.get("apple") or {}
+    cfg["backends"] = {
+        "google": {
+            "enabled": g_sec.get("enabled") if isinstance(g_sec.get("enabled"), bool) else None,
+            "webhook_url": cfg["webhook_url"],
+            "secret": cfg["secret"],
+            "calendar_id": cfg["calendar_id"],
+        },
+        "outlook": {
+            "enabled": bool(o_sec.get("enabled", False)),
+            "client_id": os.environ.get("QCAL_OUTLOOK_CLIENT_ID") or str(o_sec.get("client_id", "")),
+            "tenant": str(o_sec.get("tenant") or "common"),
+            "calendar_id": str(o_sec.get("calendar_id", "")),
+        },
+        "apple": {
+            "enabled": bool(a_sec.get("enabled", False)),
+            "calendar_name": str(a_sec.get("calendar_name") or a_sec.get("calendar_id") or ""),
+        },
+    }
     cfg["_path"] = str(path)
     return cfg
 

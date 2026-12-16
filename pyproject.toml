@@ -13,7 +13,7 @@ dependencies = ["tomli>=1.1; python_version < '3.11'"]
 qcal = "quota_calendar.cli:main"
 
 [tool.setuptools]
-packages = ["quota_calendar"]
+packages = ["quota_calendar", "quota_calendar.backends"]
 
 [tool.setuptools.package-data]
 quota_calendar = ["config.example.toml"]

@@ -185,3 +185,42 @@ class SchedulerTests(unittest.TestCase):
         state["codex"]["weekly"] = weekly_future
         self.assertEqual(scheduler.next_wake(self.rules, state, NOW),
                          (int((NOW + timedelta(minutes=3)).timestamp()), "codex", "five_hour"))
+
+    def test_macos_launchd_timer_and_deadline(self):
+        with mock.patch("quota_calendar.scheduler.sys.platform", "darwin"), \
+                mock.patch.object(Path, "home", return_value=self.root), \
+                mock.patch("quota_calendar.config.config_dir", return_value=self.root / ".config/quota-calendar"), \
+                mock.patch.dict(os.environ, {"QCAL_CONFIG": str(self.root / ".config/quota-calendar/config.toml")}), \
+                mock.patch.object(scheduler.subprocess, "run") as run:
+            cfg_file = self.root / ".config/quota-calendar/config.toml"
+            cfg_file.parent.mkdir(parents=True)
+            cfg_file.write_text("")
+            self.assertIsNone(scheduler.timer_path())
+
+            main_plist = scheduler.launchd_main_plist()
+            main_plist.parent.mkdir(parents=True)
+            import plistlib
+            main_plist.write_bytes(plistlib.dumps({
+                "Label": scheduler.LAUNCHD_MAIN_LABEL,
+                "ProgramArguments": ["/usr/local/bin/qcal", "--quiet", "run", "--timer"],
+                "EnvironmentVariables": {"PATH": "/usr/local/bin:/usr/bin:/bin"},
+            }))
+            next_plist = scheduler.timer_path()
+            self.assertEqual(next_plist, scheduler.launchd_next_plist())
+
+            scheduler.set_deadline(next_plist, self.due.timestamp())
+            self.assertTrue(next_plist.is_file())
+            self.assertEqual(run.call_count, 2)  # bootout + bootstrap
+            # Idempotent rewrite skips launchctl calls.
+            scheduler.set_deadline(next_plist, self.due.timestamp())
+            self.assertEqual(run.call_count, 2)
+
+            fire_ts = ((int(self.due.timestamp()) + 59) // 60) * 60
+            fire_dt = datetime.fromtimestamp(fire_ts, timezone.utc)
+            self.assertFalse(scheduler.extra_tick(next_plist, NOW))
+            self.assertTrue(scheduler.extra_tick(next_plist, fire_dt))
+            self.assertFalse(scheduler.extra_tick(next_plist, NOW + timedelta(minutes=30)))
+
+            scheduler.set_deadline(next_plist, None)
+            self.assertFalse(next_plist.exists())
+            self.assertEqual(run.call_count, 3)  # bootout on clear

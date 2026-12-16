@@ -2,7 +2,7 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-**quota-calendar** is a lightweight command-line tool that puts the next **Codex**, **Claude Code**, and **Antigravity** quota resets on one Google Calendar. Run `qcal sync` on demand or on a schedule. Each quota window gets one event that moves when the reset time changes.
+**quota-calendar** is a lightweight command-line tool that puts the next **Codex**, **Claude Code**, and **Antigravity** quota resets on your **Google Calendar**, **Outlook Calendar**, and/or **macOS Apple Calendar**. Run `qcal sync` on demand or on a schedule. Each quota window gets one event per enabled calendar that moves when the reset time changes.
 
 Weekly events are on by default. You can also track 5-hour windows, get reminders before a banked Codex reset expires, or [schedule a wake-up](#optional-wake-ups).
 
@@ -14,9 +14,13 @@ Weekly events are on by default. You can also track 5-hour windows, get reminder
 - **Antigravity** — Runs `agy usage --json` and reads separate reset times for the Gemini and Claude/GPT model groups.
 - **Claude Code** — Reads the latest `rate_limits` from the [status line](#claude-code). The hook caches only the reset time and usage percentage for each window.
 
-**Calendar sync** — `qcal` checks its local sync history and skips unchanged events. It sends event details, including the usage snapshot when available, to your Google Apps Script webhook via HTTPS POST. The script verifies `QCAL_SECRET` and uses the target key to update the matching event or create it if missing.
+**Calendar sync** — `qcal` checks its local sync history per backend and skips unchanged events. Supported backends (usable singly or simultaneously) are:
 
-You authorize Calendar access once in Apps Script. No local Google OAuth setup is required. `qcal` never sends AI login credentials or session logs to the webhook.
+- **Google Calendar (`google`)** — Sends event details via HTTPS POST to your Google Apps Script webhook. You authorize Calendar access once in Apps Script, with no local Google OAuth setup.
+- **Outlook Calendar (`outlook`)** — Uses Microsoft Graph API with OAuth2 Device Code Flow (`qcal auth outlook`) and refreshes tokens automatically.
+- **Apple Calendar (`apple`, macOS)** — Writes directly to Calendar.app via `osascript` (syncs to iPhone/iPad when iCloud is enabled).
+
+`qcal` never sends AI login credentials or session logs to any calendar backend.
 
 ## Quick start
 
@@ -40,7 +44,11 @@ Add the `export` line to your shell profile if needed. Keep the checkout in plac
 
 `qcal init` creates `~/.config/quota-calendar/config.toml` and prints a random **QCAL_SECRET**. Keep it for step 2. You can probe quotas and preview changes before connecting a calendar. For standalone Claude Code, [connect the status line](#claude-code) first.
 
-### 2. Connect Google Calendar
+### 2. Connect a calendar backend
+
+You can enable one or multiple backends in `~/.config/quota-calendar/config.toml`:
+
+#### Option A: Google Calendar (default)
 
 1. Create a project in [Google Apps Script](https://script.google.com/). Paste [Code.gs](apps_script/Code.gs) into the editor and save.
 2. Open **Project Settings → Script properties**. Add `QCAL_SECRET` with the value printed by `qcal init`.
@@ -49,6 +57,28 @@ Add the `export` line to your shell profile if needed. Keep the checkout in plac
 5. Copy the URL ending in `/exec` into `webhook_url` under `[google]` in `config.toml`. Leave `calendar_id` empty for your default calendar, or enter another calendar’s ID.
 
 The webhook runs with your Calendar permissions. Keep the URL and secret private and the file permissions at `600`. If you change the script, publish a new version under **Deploy → Manage deployments** to keep the same URL.
+
+#### Option B: Outlook Calendar (Microsoft Graph)
+
+1. Register a free **Public client / native** app in Azure Portal (`https://portal.azure.com` → App registrations → Authentication → enable **Allow public client flows**) and copy the **Application (client) ID**. Grant delegated permission `Calendars.ReadWrite` (and `offline_access`).
+2. Add to `config.toml` (set `[google]` `enabled = false` if you do not use Google Calendar):
+   ```toml
+   [outlook]
+   enabled = true
+   client_id = "your-azure-app-client-id"
+   tenant = "common"
+   calendar_id = ""
+   ```
+3. Run `qcal auth outlook` once and complete the browser device-code login. Tokens are stored in `~/.local/state/quota-calendar/outlook-auth.json` (`chmod 600`) and refreshed automatically.
+
+#### Option C: macOS Apple Calendar
+
+Add to `config.toml` and approve macOS Calendar automation permission on first run:
+```toml
+[apple]
+enabled = true
+calendar_name = ""   # empty = first calendar, or a specific name like "AI Quota"
+```
 
 ### 3. Sync your first event
 
@@ -138,6 +168,7 @@ Use `source = "weekly"` for a fixed schedule or `source = "manual"` for manual e
 | Inspect quota windows as JSON | `qcal probe --json` |
 | Preview all changes | `qcal sync --dry-run` |
 | Sync all enabled events | `qcal sync` |
+| Target one calendar backend (`google`/`outlook`/`apple`) | `qcal sync --backend outlook` |
 | Set a countdown | `qcal set agy +6d12h` |
 | Preview an absolute local time | `qcal set claude "2030-12-21 15:00" --dry-run` |
 | Restore a deleted event when the reset time is unchanged | `qcal sync agy-claude --force` |
@@ -169,7 +200,7 @@ For **cron**, add the following line with `crontab -e`. Wake checks run only at 
 */30 * * * * PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin $HOME/.local/bin/qcal --quiet run
 ```
 
-On **macOS**, edit the placeholder paths in `contrib/com.quota-calendar.qcal.plist` and load it into `launchd`:
+On **macOS**, edit the placeholder paths in `contrib/com.quota-calendar.qcal.plist` and load it into `launchd` (supports dynamic wake scheduling via `com.quota-calendar.qcal-next.plist` just like Linux `systemd`):
 
 ```bash
 cp contrib/com.quota-calendar.qcal.plist ~/Library/LaunchAgents/

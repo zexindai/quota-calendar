@@ -120,7 +120,8 @@ enabled = false
         unit.parent.mkdir(parents=True)
         unit.write_text("ExecStart=qcal run --timer")
         config.write_template(self.path)
-        self.assertIsNotNone(scheduler.timer_path())
+        with mock.patch.object(scheduler.sys, "platform", "linux"):
+            self.assertIsNotNone(scheduler.timer_path())
 
     def test_reject_config_typos(self):
         for text in ('[generall]', '[sync.codex]\nweekly = "false"', '[google]\nsecrett = "x"',

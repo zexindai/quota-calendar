@@ -2,7 +2,7 @@
 
 [English](README.md) · **简体中文**
 
-**quota-calendar** 是一款轻量级命令行工具，让你在同一个 Google 日历里查看 **Codex、Claude Code 和 Antigravity** 的下次额度刷新时间。可以手动运行 `qcal sync`，也可以定时同步。每个额度窗口只保留一条日程，刷新时间变化时会原地移动。
+**quota-calendar** 是一款轻量级命令行工具，让你在 **Google 日历、Outlook 日历或 macOS Apple 日历**里查看 **Codex、Claude Code 和 Antigravity** 的下次额度刷新时间（支持单独或同时同步多个日历）。可以手动运行 `qcal sync`，也可以定时同步。每个额度窗口在每个已启用日历中只保留一条日程，刷新时间变化时会原地移动。
 
 默认同步每周额度。你也可以开启五小时日程、设置 Codex 重置卡到期提醒，或[安排自动唤醒](#可选的自动唤醒)。
 
@@ -14,9 +14,13 @@
 - **Antigravity** 运行 `agy usage --json`，分别读取 Gemini 和 Claude/GPT 两个模型组的刷新时间。
 - **Claude Code** 通过[状态栏](#claude-code)接收最新的 `rate_limits` 数据。状态栏脚本只缓存每个窗口的刷新时间和已用百分比。
 
-**日历同步**时，`qcal` 会先比对上次的本地同步记录，跳过没有变化的日程。需要写入时，它通过 HTTPS POST 将日程信息发送到你部署的 Google Apps Script Webhook。若能读到使用率，也会写进日程备注。脚本校验 `QCAL_SECRET` 后，按目标标识查找并更新日程，找不到时才创建。
+**日历同步**时，`qcal` 会按日历后端分别比对本地同步记录，跳过没有变化的日程。支持以下后端（可单选，也可同时开启多个）：
 
-只需在 Apps Script 中授权一次日历访问，无需在本机配置 Google OAuth。`qcal` 不会将 AI 工具的登录凭证或会话日志发送到 Webhook。
+- **Google 日历（`google`）**：通过 HTTPS POST 将日程发送到你部署的 Google Apps Script Webhook；只需在网页端授权一次，无需本机配置 Google OAuth。
+- **Outlook 日历（`outlook`）**：直连 Microsoft Graph API，使用设备码登录（`qcal auth outlook`）一次授权后自动静默刷新令牌。
+- **Apple 日历（`apple`，macOS）**：通过 `osascript` 写入本机「日历」App（开启 iCloud 后会自动同步到 iPhone/iPad）。
+
+`qcal` 不会将任何 AI 工具的登录凭证或会话日志发送到日历后端。
 
 ## 快速上手
 
@@ -40,7 +44,11 @@ qcal sync --dry-run
 
 `qcal init` 会创建 `~/.config/quota-calendar/config.toml` 并打印随机密钥 **QCAL_SECRET**。下一步需要用到它。连接日历前就能探测额度和预览变更。使用独立 Claude Code 时，请先[接入状态栏](#claude-code)。
 
-### 2. 连接 Google Calendar
+### 2. 连接日历后端
+
+可在 `~/.config/quota-calendar/config.toml` 中开启一个或多个日历后端：
+
+#### 方案 A：Google Calendar（默认）
 
 1. 在 [Google Apps Script](https://script.google.com/) 新建项目，将 [Code.gs](apps_script/Code.gs) 的内容粘贴到编辑器中并保存。
 2. 打开 **项目设置 → 脚本属性**，添加 `QCAL_SECRET`，值填入 `qcal init` 打印的密钥。
@@ -49,6 +57,28 @@ qcal sync --dry-run
 5. 复制以 `/exec` 结尾的网址，填入 `config.toml` 的 `[google]` 区段下的 `webhook_url`。`calendar_id` 留空时使用默认日历，也可以填入其他日历的 ID。
 
 Webhook 使用你的日历权限。请妥善保管网址和密钥，配置文件权限保持为 `600`。修改脚本后，通过 **部署 → 管理部署** 发布新版本即可沿用原网址。
+
+#### 方案 B：Outlook 日历（Microsoft Graph）
+
+1. 在 Azure Portal（`https://portal.azure.com` → 应用注册）新建一个免费应用：在「身份验证」中开启 **允许公共客户端流**，添加委托权限 `Calendars.ReadWrite` 和 `offline_access`，复制 **应用程序(客户端) ID**。
+2. 在 `config.toml` 中添加（如不用 Google 日历，可在 `[google]` 下设置 `enabled = false`）：
+   ```toml
+   [outlook]
+   enabled = true
+   client_id = "your-azure-app-client-id"
+   tenant = "common"
+   calendar_id = ""
+   ```
+3. 运行一次 `qcal auth outlook`，按终端提示去浏览器输入设备码完成登录。令牌保存在 `~/.local/state/quota-calendar/outlook-auth.json`（权限 `600`），之后自动刷新。
+
+#### 方案 C：macOS Apple 日历
+
+在 `config.toml` 中启用后，首次运行按 macOS 系统弹窗授予「日历」控制权限即可：
+```toml
+[apple]
+enabled = true
+calendar_name = ""   # 留空使用首个日历，也可填具体名称如 "AI Quota"
+```
 
 ### 3. 同步第一条日程
 
@@ -138,6 +168,7 @@ schedule = "Fri 02:00 Europe/Paris"
 | 以 JSON 查看额度窗口 | `qcal probe --json` |
 | 预览全部日历变更 | `qcal sync --dry-run` |
 | 同步所有已开启的日程 | `qcal sync` |
+| 只同步指定日历后端（`google`/`outlook`/`apple`） | `qcal sync --backend outlook` |
 | 用倒计时设置刷新时间 | `qcal set agy +6d12h` |
 | 预览指定的本地时间 | `qcal set claude "2030-12-21 15:00" --dry-run` |
 | 刷新时间未变时恢复被误删的日程 | `qcal sync agy-claude --force` |
@@ -169,7 +200,7 @@ systemctl --user list-timers qcal.timer
 */30 * * * * PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin $HOME/.local/bin/qcal --quiet run
 ```
 
-**macOS** 用户可替换 `contrib/com.quota-calendar.qcal.plist` 中的用户名路径后使用 `launchd` 定时运行：
+**macOS** 用户可替换 `contrib/com.quota-calendar.qcal.plist` 中的用户名路径后使用 `launchd` 定时运行（同样支持通过 `com.quota-calendar.qcal-next.plist` 做精确唤醒调度）：
 
 ```bash
 cp contrib/com.quota-calendar.qcal.plist ~/Library/LaunchAgents/

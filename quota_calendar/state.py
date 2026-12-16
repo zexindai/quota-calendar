@@ -29,6 +29,50 @@ def save_state(state: Dict[str, Any]) -> None:
     save_json(state_path(), state)
 
 
+def backend_state(state: Dict[str, Any], backend: str) -> Dict[str, Any]:
+    if backend == "google":
+        return {k: v for k, v in state.items() if k != "_backends" and isinstance(v, dict)}
+    buckets = state.get("_backends")
+    if isinstance(buckets, dict) and isinstance(buckets.get(backend), dict):
+        return {k: v for k, v in buckets[backend].items() if isinstance(v, dict)}
+    return {}
+
+
+def get_entry(state: Dict[str, Any], backend: str, target: str) -> Dict[str, Any]:
+    if backend == "google":
+        val = state.get(target)
+        return val if isinstance(val, dict) else {}
+    buckets = state.get("_backends")
+    if isinstance(buckets, dict) and isinstance(buckets.get(backend), dict):
+        val = buckets[backend].get(target)
+        return val if isinstance(val, dict) else {}
+    return {}
+
+
+def set_entry(state: Dict[str, Any], backend: str, target: str, entry: Dict[str, Any]) -> None:
+    if backend == "google":
+        state[target] = entry
+        return
+    buckets = state.setdefault("_backends", {})
+    buckets.setdefault(backend, {})[target] = entry
+
+
+def pop_entry(state: Dict[str, Any], backend: str, target: str) -> None:
+    if backend == "google":
+        state.pop(target, None)
+        return
+    buckets = state.get("_backends")
+    if not isinstance(buckets, dict):
+        return
+    bucket = buckets.get(backend)
+    if isinstance(bucket, dict):
+        bucket.pop(target, None)
+        if not bucket:
+            buckets.pop(backend, None)
+    if not buckets:
+        state.pop("_backends", None)
+
+
 def save_json(p: Path, data: Dict[str, Any]) -> None:
     """Atomically replace a private JSON file, including on concurrent reads."""
     p.parent.mkdir(parents=True, exist_ok=True)

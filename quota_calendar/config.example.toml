@@ -9,9 +9,22 @@ event_title_quota = "remaining"   # 标题百分比："remaining"（剩余）、
 verify_interval_hours = 24        # 定期核对远端日程是否被误删（小时），0 为关闭
 
 [google]
+# enabled = true                  # 显式设为 false 可只使用 Outlook 或 Apple 日历
 webhook_url = "https://script.google.com/macros/s/XXXXXXXX/exec"
 secret = "change-me-to-the-same-value-as-QCAL_SECRET"
 calendar_id = ""                  # 留空使用默认日历
+
+# 可选：Outlook 日历（Microsoft Graph API，配置后运行 `qcal auth outlook` 授权）
+# [outlook]
+# enabled = true
+# client_id = "your-azure-app-client-id"
+# tenant = "common"               # 个人账号与组织账号均适用
+# calendar_id = ""                # 留空使用默认日历
+
+# 可选：macOS Apple 日历（通过 osascript 写入本地 Calendar.app，支持 iCloud 同步）
+# [apple]
+# enabled = true
+# calendar_name = ""              # 留空使用首个日历；也可填具体日历名如 "AI Quota"
 
 [aliases]
 agy = "agy-gemini"
