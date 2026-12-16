@@ -189,8 +189,9 @@ class SchedulerTests(unittest.TestCase):
     def test_macos_launchd_timer_and_deadline(self):
         with mock.patch("quota_calendar.scheduler.sys.platform", "darwin"), \
                 mock.patch.object(Path, "home", return_value=self.root), \
-                mock.patch("quota_calendar.config.config_dir", return_value=self.root / ".config/quota-calendar"), \
-                mock.patch.dict(os.environ, {"QCAL_CONFIG": str(self.root / ".config/quota-calendar/config.toml")}), \
+                mock.patch("quota_calendar.scheduler.config_dir", return_value=self.root / ".config/quota-calendar"), \
+                mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.root / ".config"),
+                                             "QCAL_CONFIG": str(self.root / ".config/quota-calendar/config.toml")}), \
                 mock.patch.object(scheduler.subprocess, "run") as run:
             cfg_file = self.root / ".config/quota-calendar/config.toml"
             cfg_file.parent.mkdir(parents=True)
