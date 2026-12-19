@@ -150,6 +150,6 @@ title = "My Codex"
         self.assertEqual(cfg["event_title_quota"], "used")
         self.assertEqual(cfg["verify_interval_hours"], 0)
         self.assertEqual(cfg["targets"]["codex"]["title"], "My Codex")
-        self.assertEqual(cfg["targets"]["agy-gemini"]["title"], "AGY Gemini 每周额度刷新")
+        self.assertEqual(cfg["targets"]["agy-gemini"]["title"], "AGY Gemini 额度刷新")
         self.path.write_text('[general]\nevent_title_quota = "off"\n')
         self.assertEqual(config.load_config()["event_title_quota"], "off")

@@ -47,7 +47,7 @@ DEFAULTS: Dict[str, Any] = {
     "agy_bin": "",                # empty = auto-detect
     "targets": {
         "codex": {
-            "title": "Codex Weekly Reset",
+            "title": "Codex Reset",
             "source": "codex",
             "enabled": True,
         },
@@ -58,19 +58,19 @@ DEFAULTS: Dict[str, Any] = {
             "enabled": True,
         },
         "agy-claude": {
-            "title": "AGY Claude Weekly Reset",
+            "title": "AGY Claude Reset",
             "source": "agy",
             "bucket": "3p-weekly",
             "enabled": True,
         },
         "agy-gemini": {
-            "title": "AGY Gemini Weekly Reset",
+            "title": "AGY Gemini Reset",
             "source": "agy",
             "bucket": "gemini-weekly",
             "enabled": True,
         },
         "claude": {
-            "title": "Claude Weekly Reset",
+            "title": "Claude Reset",
             "source": "manual",
             "enabled": True,
         },
@@ -86,21 +86,21 @@ DEFAULTS: Dict[str, Any] = {
 TOOLS = ("codex", "agy-claude", "agy-gemini", "claude")
 PERIODS = {"weekly": "", "five_hour": "-5h", "reset_expiry": "-expiry"}
 ZH_TITLES = {
-    "codex": "Codex 每周额度刷新",
+    "codex": "Codex 额度刷新",
     "codex-5h": "Codex 5小时额度刷新",
     "codex-expiry": "Codex 重置卡到期",
-    "agy-claude": "AGY Claude 每周额度刷新",
+    "agy-claude": "AGY Claude 额度刷新",
     "agy-claude-5h": "AGY Claude 5小时额度刷新",
-    "agy-gemini": "AGY Gemini 每周额度刷新",
+    "agy-gemini": "AGY Gemini 额度刷新",
     "agy-gemini-5h": "AGY Gemini 5小时额度刷新",
-    "claude": "Claude 每周额度刷新",
+    "claude": "Claude 额度刷新",
     "claude-5h": "Claude 5小时额度刷新",
 }
 
 for _name in TOOLS:
     _base = DEFAULTS["targets"][_name]
     DEFAULTS["targets"][_name + "-5h"] = {
-        "title": _base["title"].replace("Weekly", "5h"),
+        "title": _base["title"].replace("Reset", "5h Reset"),
         "source": "claude" if _name == "claude" else _base["source"],
         "enabled": False,
         "reminder_minutes": [],

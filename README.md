@@ -89,7 +89,7 @@ qcal sync codex
 qcal status
 ```
 
-Replace `codex` with a target below, or use `qcal sync` for all enabled tools. Check that `qcal ping` reports the intended calendar before writing. A successful Codex sync adds or updates **Codex Weekly Reset** when a reset time is available.
+Replace `codex` with a target below, or use `qcal sync` for all enabled tools. Check that `qcal ping` reports the intended calendar before writing. A successful Codex sync adds or updates **Codex Reset** when a reset time is available.
 
 ## Choose what to track
 

@@ -89,7 +89,7 @@ qcal sync codex
 qcal status
 ```
 
-先确认 `qcal ping` 返回的是目标日历，再执行实际同步。能读取 Codex 每周刷新时间时，日历里会出现或更新 **Codex Weekly Reset**。你可以把 `codex` 换成下表中的目标，也可以运行 `qcal sync` 同步所有已开启的工具。
+先确认 `qcal ping` 返回的是目标日历，再执行实际同步。能读取 Codex 每周刷新时间时，日历里会出现或更新 **Codex Reset**。你可以把 `codex` 换成下表中的目标，也可以运行 `qcal sync` 同步所有已开启的工具。
 
 ## 选择同步内容
 

@@ -317,8 +317,8 @@ class CliFlowTests(unittest.TestCase):
             rc, out, _ = self.run_cli("sync")
             self.assertEqual(rc, 0)
             self.assertEqual(set(self.fake.events), {"codex", "agy-claude"})  # gemini unused -> skipped
-            self.assertEqual(self.fake.events["codex"]["title"], "Codex Weekly Reset (37% left)")
-            self.assertEqual(self.fake.events["agy-claude"]["title"], "AGY Claude Weekly Reset (45% left)")
+            self.assertEqual(self.fake.events["codex"]["title"], "Codex Reset (37% left)")
+            self.assertEqual(self.fake.events["agy-claude"]["title"], "AGY Claude Reset (45% left)")
             self.assertIn("尚未使用", out)
             n = len(self.fake.calls)
 
@@ -486,7 +486,7 @@ class CliFlowTests(unittest.TestCase):
             capture(estimated, 50)
             self.run_cli("sync", "claude")
             self.assertEqual(len(self.fake.calls), 3)
-            self.assertEqual(self.fake.events["claude"]["title"], "Claude Weekly Reset (50% left)")
+            self.assertEqual(self.fake.events["claude"]["title"], "Claude Reset (50% left)")
             capture(estimated + timedelta(hours=1), 55)
             self.assertIn("已移动", self.run_cli("sync", "claude")[1])
             self.assertIn("Usage at Sync: 55%", self.fake.calls[-1]["description"])
@@ -524,14 +524,14 @@ class CliFlowTests(unittest.TestCase):
         rc, out, _ = self.run_cli("set", "agy", "+6d12h")
         self.assertEqual(rc, 0)
         ev = self.fake.events["agy-gemini"]
-        self.assertEqual(ev["title"], "AGY Gemini Weekly Reset")
+        self.assertEqual(ev["title"], "AGY Gemini Reset")
         start = datetime.fromisoformat(ev["start"].replace("Z", "+00:00"))
         delta = start - datetime.now(timezone.utc)
         self.assertTrue(timedelta(days=6, hours=11, minutes=58) < delta < timedelta(days=6, hours=12, minutes=1))
         rc, _, _ = self.run_cli("set", "claude", "2099-01-05", "09:00")
         self.assertEqual(rc, 0)
         self.assertIn("claude", self.fake.events)
-        self.assertEqual(self.fake.events["claude"]["title"], "Claude Weekly Reset")
+        self.assertEqual(self.fake.events["claude"]["title"], "Claude Reset")
 
     def test_set_rejects_past_and_bad(self):
         self.assertEqual(self.run_cli("set", "codex", "2020-01-01 10:00")[0], 2)
@@ -636,13 +636,13 @@ class CliFlowTests(unittest.TestCase):
         cfg_path = Path(os.environ["QCAL_CONFIG"])
         with self.patch_probes():
             self.assertEqual(self.run_cli("sync", "codex")[0], 0)
-        self.assertEqual(self.fake.events["codex"]["title"], "Codex Weekly Reset (37% left)")
+        self.assertEqual(self.fake.events["codex"]["title"], "Codex Reset (37% left)")
 
         # Usage change updates title when remaining/used mode is active.
         self.codex_w.used_percent = 50
         with self.patch_probes():
             self.assertEqual(self.run_cli("sync", "codex")[0], 0)
-        self.assertEqual(self.fake.events["codex"]["title"], "Codex Weekly Reset (50% left)")
+        self.assertEqual(self.fake.events["codex"]["title"], "Codex Reset (50% left)")
 
         # Switch to "used".
         cfg = json.loads(cfg_path.read_text())
@@ -650,14 +650,14 @@ class CliFlowTests(unittest.TestCase):
         cfg_path.write_text(json.dumps(cfg))
         with self.patch_probes():
             self.assertEqual(self.run_cli("sync", "codex")[0], 0)
-        self.assertEqual(self.fake.events["codex"]["title"], "Codex Weekly Reset (50% used)")
+        self.assertEqual(self.fake.events["codex"]["title"], "Codex Reset (50% used)")
 
         # Switch to "off": hides % and skips usage-only changes.
         cfg["event_title_quota"] = "off"
         cfg_path.write_text(json.dumps(cfg))
         with self.patch_probes():
             self.assertEqual(self.run_cli("sync", "codex")[0], 0)
-        self.assertEqual(self.fake.events["codex"]["title"], "Codex Weekly Reset")
+        self.assertEqual(self.fake.events["codex"]["title"], "Codex Reset")
         calls = len(self.fake.calls)
         self.codex_w.used_percent = 80
         with self.patch_probes():
@@ -678,13 +678,13 @@ secret = "s3cret"
         with mock.patch.dict(os.environ, {"QCAL_CONFIG": str(toml_path)}):
             with self.patch_probes():
                 self.assertEqual(self.run_cli("sync", "codex")[0], 0)
-            self.assertEqual(self.fake.events["codex"]["title"], "Codex 每周额度刷新（剩余 20%）")
+            self.assertEqual(self.fake.events["codex"]["title"], "Codex 额度刷新（剩余 20%）")
             self.assertIn("同步时额度：剩余 20%（已用 80%）", self.fake.events["codex"]["description"])
             self.assertIn("可用重置 1 次", self.fake.events["codex"]["description"])
             self.assertEqual(self.fake.events["codex-expiry"]["title"], "Codex 重置卡到期")
             self.assertIn("可用重置次数：1", self.fake.events["codex-expiry"]["description"])
             self.assertEqual(self.run_cli("set", "claude", "+2d")[0], 0)
-            self.assertEqual(self.fake.events["claude"]["title"], "Claude 每周额度刷新")
+            self.assertEqual(self.fake.events["claude"]["title"], "Claude 额度刷新")
             self.assertIn("同步时额度：暂无", self.fake.events["claude"]["description"])
 
     def test_calendar_id_switch_deletes_orphan(self):
