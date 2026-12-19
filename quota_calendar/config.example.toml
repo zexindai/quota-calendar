@@ -47,7 +47,7 @@ five_hour = false
 weekly = true
 five_hour = false
 source = "claude"                 # 从 Claude Code 状态栏读取
-oauth_probe = false               # 设为 true 可在无 TUI 时（如 Paseo / claude rc）读取本机 OAuth 凭证查余量（5 分钟缓存 + 429 冷却）
+oauth_probe = false               # 设为 true 可在无 TUI 时（如无头子命令 claude rc / Agent SDK）读取本机 OAuth 凭证查余量（5 分钟缓存 + 429 冷却）
 # schedule = "Fri 02:00 Europe/Paris"  # 没有周额度数据时的可选兜底
 
 [reminders]

@@ -147,7 +147,7 @@ reminder_minutes = [15]
 }
 ```
 
-用 `claude` 启动交互式终端会话。收到一次回复后，在另一个终端运行 `qcal probe claude claude-5h`。出现 `via claude statusline` 表示已经读到数据。每个窗口只保存 [Claude Code 状态栏](https://code.claude.com/docs/en/statusline)提供的刷新时间戳和已用百分比。
+用 `claude` 或 `claude --remote-control` 启动交互式终端会话。收到一次回复后，在另一个终端运行 `qcal probe claude claude-5h`。出现 `via claude statusline` 表示已经读到数据。每个窗口只保存 [Claude Code 状态栏](https://code.claude.com/docs/en/statusline)提供的刷新时间戳和已用百分比。
 
 如果需要固定的每周兜底时间，在 qcal 的 TOML 文件中编辑 `[sync.claude]`。请把示例时间改成自己的刷新时间。省略 `schedule` 时，状态栏数据缺失或过期就会跳过周日程。
 
@@ -162,7 +162,7 @@ schedule = "Fri 02:00 Europe/Paris"
 
 设置 `source = "weekly"` 可只使用固定时间，设置 `source = "manual"` 可只保留手动输入。
 
-如果你主要以无头方式使用 Claude Code（如 Paseo 或 `claude rc`），交互式状态栏不会触发。可在 `[sync.claude]` 下可选开启 `oauth_probe = true`，在状态栏缓存过期时直接读取本机已有的 Claude OAuth 令牌查询 `https://api.anthropic.com/api/oauth/usage`（不会自行续期或记录令牌，遇到 Bedrock/Vertex/自定义 `ANTHROPIC_BASE_URL` 自动跳过，内置 5 分钟缓存和 HTTP 429 `Retry-After` 冷却）。若刚有交互式状态栏数据，仍优先使用状态栏数据。
+如果你主要以无头方式使用 Claude Code（如 Agent SDK / 自动化宿主，或无头子命令 `claude rc` / `claude remote-control`），交互式状态栏不会触发。可在 `[sync.claude]` 下可选开启 `oauth_probe = true`，在状态栏缓存过期时直接读取本机已有的 Claude OAuth 令牌查询 `https://api.anthropic.com/api/oauth/usage`（不会自行续期或记录令牌，遇到 Bedrock/Vertex/自定义 `ANTHROPIC_BASE_URL` 自动跳过，内置 5 分钟缓存和 HTTP 429 `Retry-After` 冷却）。若刚有交互式状态栏数据，仍优先使用状态栏数据。
 
 ## 常用命令
 

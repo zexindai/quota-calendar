@@ -899,13 +899,33 @@ schedule = "Fri 02:00 Europe/Paris"
             self.assertIn("via claude statusline", out)
             self.assertEqual(len(calls), 1)
 
-            # 429 persists cooldown and skips subsequent HTTP requests.
+            # bypass_cache skips the 5-minute TTL and updates the cache.
             probes._claude_path("weekly").unlink()
+            res_cached = probes.probe_claude_oauth({}, cli.log)
+            self.assertEqual(res_cached["weekly"].used_percent, 39)
+            self.assertEqual(len(calls), 2)
+            payload["seven_day"]["utilization"] = 41
+            res_bypass = probes.probe_claude_oauth({}, cli.log, bypass_cache=True)
+            self.assertEqual(res_bypass["weekly"].used_percent, 41)
+            self.assertEqual(len(calls), 3)
+            saved_cache = json.loads(probes._claude_oauth_cache_path().read_text())
+            self.assertEqual(saved_cache["windows"]["weekly"]["used_percentage"], 41)
+
+            # refresh_after_wake passes bypass_cache=True to live_windows.
+            from quota_calendar import wake
+            wake_state = Path(self.tmp.name) / "st" / "quota-calendar" / "wake-state.json"
+            wake_state.write_text(json.dumps({"claude": {}}))
+            with mock.patch("quota_calendar.wake.live_windows", return_value=res_bypass) as mock_lw:
+                wake.refresh_after_wake(["claude"], {"targets": {"claude": {"oauth_probe": True}}})
+                self.assertTrue(mock_lw.call_args.kwargs.get("bypass_cache"))
+
+            # 429 persists cooldown and skips subsequent HTTP requests (even with bypass_cache=True).
+            probes._claude_oauth_cache_path().unlink()
             err429 = urllib.error.HTTPError(probes.CLAUDE_OAUTH_URL, 429, "Too Many Requests",
                                             {"Retry-After": "1800"}, None)
             with mock.patch("quota_calendar.probes.urllib.request.urlopen", side_effect=err429) as mock429:
                 res1 = probes.probe_claude_oauth({}, cli.log)
-                res2 = probes.probe_claude_oauth({}, cli.log)
+                res2 = probes.probe_claude_oauth({}, cli.log, bypass_cache=True)
                 self.assertEqual(res1, {})
                 self.assertEqual(res2, {})
                 self.assertEqual(mock429.call_count, 1)

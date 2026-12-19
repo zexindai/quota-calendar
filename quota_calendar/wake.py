@@ -135,16 +135,18 @@ def due_periods(policy, state, now):
     return due
 
 
-def live_windows(name, cfg, cache):
+def live_windows(name, cfg, cache, *, bypass_cache: bool = False):
     """Never use historical Codex logs or a fixed weekly fallback to authorize a prompt."""
     if name == "claude":
         out = {p: probes.probe_claude(p, include_expired=True) for p in PERIOD_SECONDS}
         if cfg["targets"].get("claude", {}).get("oauth_probe"):
-            if "claude_oauth" not in cache:
-                cache["claude_oauth"] = probes.probe_claude_oauth(cfg, log, include_expired=True)
+            if bypass_cache or "claude_oauth" not in cache:
+                cache["claude_oauth"] = probes.probe_claude_oauth(
+                    cfg, log, include_expired=True, bypass_cache=bypass_cache
+                )
             oauth = cache["claude_oauth"]
             for p in PERIOD_SECONDS:
-                if probes.claude_statusline_fresh(p) is None and oauth.get(p) is not None:
+                if (bypass_cache or probes.claude_statusline_fresh(p) is None) and oauth.get(p) is not None:
                     out[p] = oauth[p]
         return out
     if name == "codex":
@@ -298,7 +300,7 @@ def refresh_after_wake(names, cfg):
     for name in names:
         source = "agy" if name.startswith("agy-") else name
         try:
-            windows = live_windows(name, cfg, cache)
+            windows = live_windows(name, cfg, cache, bypass_cache=True)
         except (probes.ProbeError, OSError) as exc:
             log.warning("%s post-wake probe skipped: %s", name, exc)
             shared[source] = (None, str(exc))
@@ -342,7 +344,7 @@ def run_wake(cfg, targets, ui, dry_run, *, snapshots=None):
             ui.info(f"[{name}] 跳过：不在计划内、已启动或冷却中")
             continue
         try:
-            windows = live_windows(name, cfg, cache)
+            windows = live_windows(name, cfg, cache, bypass_cache=True)
         except (probes.ProbeError, OSError) as exc:
             log.warning("%s wake probe skipped: %s", name, exc)
             ui.info(f"[{name}] 跳过：无法核实额度")

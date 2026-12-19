@@ -309,7 +309,9 @@ def _cached_oauth_windows(cache: Dict[str, Any], include_expired: bool) -> Dict[
     return out
 
 
-def probe_claude_oauth(cfg: Dict[str, Any], log, *, include_expired: bool = False) -> Dict[str, Window]:
+def probe_claude_oauth(
+    cfg: Dict[str, Any], log, *, include_expired: bool = False, bypass_cache: bool = False
+) -> Dict[str, Window]:
     cache = _load_claude_oauth_cache()
     now = time.time()
     limited_until = float(cache.get("rate_limited_until", 0) or 0)
@@ -317,7 +319,7 @@ def probe_claude_oauth(cfg: Dict[str, Any], log, *, include_expired: bool = Fals
         log.info("claude oauth usage in 429 cooldown (%.0fs remaining)", limited_until - now)
         return _cached_oauth_windows(cache, include_expired)
     fetched_at = float(cache.get("fetched_at", 0) or 0)
-    if cache.get("windows") and 0 <= now - fetched_at < CLAUDE_OAUTH_CACHE_TTL:
+    if not bypass_cache and cache.get("windows") and 0 <= now - fetched_at < CLAUDE_OAUTH_CACHE_TTL:
         return _cached_oauth_windows(cache, include_expired)
     token = _read_claude_oauth_token(now)
     if not token:

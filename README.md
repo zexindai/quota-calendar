@@ -147,7 +147,7 @@ Merge this setting into `~/.claude/settings.json` for the same user who runs `qc
 }
 ```
 
-Start an interactive terminal session with `claude`. After a reply, run `qcal probe claude claude-5h` in another terminal. Look for `via claude statusline`. For each window, qcal saves only the reset timestamp and usage percentage supplied by the [Claude Code status line](https://code.claude.com/docs/en/statusline).
+Start an interactive terminal session with `claude` or `claude --remote-control`. After a reply, run `qcal probe claude claude-5h` in another terminal. Look for `via claude statusline`. For each window, qcal saves only the reset timestamp and usage percentage supplied by the [Claude Code status line](https://code.claude.com/docs/en/statusline).
 
 For an optional weekly fallback, edit `[sync.claude]` in qcal’s TOML file. Replace the example with your own reset time. Omit `schedule` to skip the event when no valid status data is available.
 
@@ -162,7 +162,7 @@ schedule = "Fri 02:00 Europe/Paris"
 
 Use `source = "weekly"` for a fixed schedule or `source = "manual"` for manual entry only.
 
-If you run Claude Code headlessly (e.g., via Paseo or `claude rc`), the interactive status line does not fire. As an opt-in fallback, add `oauth_probe = true` under `[sync.claude]` to query Anthropic’s OAuth usage endpoint (`https://api.anthropic.com/api/oauth/usage`) using Claude Code’s existing local OAuth token (never refreshed or logged, skipped for Bedrock/Vertex/custom base URLs, with a 5-minute cache and HTTP 429 `Retry-After` cooldown). Fresh status line data always takes precedence.
+If you run Claude Code headlessly (e.g., via Agent SDK / automation runners, or the headless `claude rc` / `claude remote-control` subcommand), the interactive status line does not fire. As an opt-in fallback, add `oauth_probe = true` under `[sync.claude]` to query Anthropic’s OAuth usage endpoint (`https://api.anthropic.com/api/oauth/usage`) using Claude Code’s existing local OAuth token (never refreshed or logged, skipped for Bedrock/Vertex/custom base URLs, with a 5-minute cache and HTTP 429 `Retry-After` cooldown). Fresh status line data always takes precedence.
 
 ## Everyday commands
 
