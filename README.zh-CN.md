@@ -12,7 +12,7 @@
 
 - **Codex** 通过 `codex app-server` 的 JSON-RPC 接口调用 `account/rateLimits/read`。查询失败时，从本地会话日志中读取额度记录。
 - **Antigravity** 运行 `agy usage --json`，分别读取 Gemini 和 Claude/GPT 两个模型组的刷新时间。
-- **Claude Code** 通过[状态栏](#claude-code)接收最新的 `rate_limits` 数据。状态栏脚本只缓存每个窗口的刷新时间和已用百分比。
+- **Claude Code** 通过[状态栏](#claude-code)缓存最新的 `rate_limits` 数据（每个窗口仅保存刷新时间和已用百分比），并支持可选开启 `oauth_probe = true` 兜底：使用 Claude Code 本机已有 OAuth 令牌查询 Anthropic usage 接口（5 分钟缓存 + HTTP 429 冷却）。
 
 **日历同步**时，`qcal` 会按日历后端分别比对本地同步记录，跳过没有变化的日程。支持以下后端（可单选，也可同时开启多个）：
 
@@ -42,7 +42,7 @@ qcal sync --dry-run
 
 如果新终端找不到 `qcal`，将上面的 `export` 命令加入 Shell 启动文件。使用软链接时请保留仓库目录及其路径。也可以在仓库根目录运行 `pipx install .` 安装。
 
-`qcal init` 会创建 `~/.config/quota-calendar/config.toml` 并打印随机密钥 **QCAL_SECRET**（若使用方案 A 的 Google 日历会在下一步用到）。连接日历前就能探测额度和预览变更。使用独立 Claude Code 时，请先[接入状态栏](#claude-code)。
+`qcal init` 会创建 `~/.config/quota-calendar/config.toml` 并打印随机密钥 **QCAL_SECRET**（若使用方案 A 的 Google 日历会在下一步用到）。连接日历前就能探测额度和预览变更。使用独立 Claude Code 时，请先[接入状态栏或开启 OAuth 探测](#claude-code)。
 
 ### 2. 连接日历后端
 
@@ -122,13 +122,13 @@ reset_expiry = [4320, 1440]
 reminder_minutes = [15]
 ```
 
-- 提醒时间以分钟为单位，`[]` 表示关闭提醒。每条日程都可以单独设置 `title`、`color`、`event_duration_minutes`、`calendar_id` 和 `reminder_minutes`。
+- 提醒时间以分钟为单位，`[]` 表示关闭提醒。每条日程都可以单独设置 `title`、`color`、`event_duration_minutes`、`calendar_id`、`outlook_calendar_id`、`apple_calendar_id` 和 `reminder_minutes`。
 - 在 `[general]` 中将 `timezone` 设为 `Europe/Paris` 等时区名称，留空则使用系统时区。日程默认持续 15 分钟。
 - 在 `[general]` 中设置 `event_language`（`"en"` 默认英文，或 `"zh"` 中文）可切换默认日程标题和备注语言（若 `[targets.<name>]` 单独写了 `title`，仍以手动标题为准）。
 - 在 `[general]` 中设置 `event_title_quota`（`"remaining"` 默认显示剩余百分比、`"used"` 显示已用百分比、`"off"` 不显示）可控制是否在日程标题里附带额度百分比。
 - 在 `[general]` 中设置 `verify_interval_hours`（默认 `24` 小时，`0` 关闭）可定期向远端核对已同步的日程是否被误删，缺失时自动重建。
 - **关闭某个窗口**时，将对应开关设为 `false`。下次完整同步会删除本地有自动同步记录的对应日程。可先运行 `qcal sync --dry-run` 检查待删除项。
-- 可通过 `QCAL_CONFIG` 指定其他 TOML 文件。`QCAL_WEBHOOK_URL` 和 `QCAL_SECRET` 可覆盖文件中的值。
+- 可通过 `QCAL_CONFIG` 指定其他 TOML 文件。`QCAL_WEBHOOK_URL`、`QCAL_SECRET` 和 `QCAL_OUTLOOK_CLIENT_ID` 可覆盖文件中的值。
 
 ### Codex 重置卡
 
@@ -147,7 +147,7 @@ reminder_minutes = [15]
 }
 ```
 
-用 `claude` 或 `claude --remote-control` 启动交互会话。收到一次回复后，在另一个终端运行 `qcal probe claude claude-5h`。出现 `via claude statusline` 表示已经读到数据。每个窗口只保存 [Claude Code 状态栏](https://code.claude.com/docs/en/statusline)提供的刷新时间戳和已用百分比。
+用 `claude` 启动交互式终端会话。收到一次回复后，在另一个终端运行 `qcal probe claude claude-5h`。出现 `via claude statusline` 表示已经读到数据。每个窗口只保存 [Claude Code 状态栏](https://code.claude.com/docs/en/statusline)提供的刷新时间戳和已用百分比。
 
 如果需要固定的每周兜底时间，在 qcal 的 TOML 文件中编辑 `[sync.claude]`。请把示例时间改成自己的刷新时间。省略 `schedule` 时，状态栏数据缺失或过期就会跳过周日程。
 
@@ -156,6 +156,7 @@ reminder_minutes = [15]
 weekly = true
 five_hour = false
 source = "claude"
+# oauth_probe = true
 schedule = "Fri 02:00 Europe/Paris"
 ```
 
@@ -241,7 +242,7 @@ model = "auto"
 
 - **连续模式**在已知刷新时间加上缓冲期后复查额度。按上面的配置，15:02:27 刷新就会在 15:05:27 检查。首次启用时如果没有历史刷新时间且额度已满，可能立即发出请求。
 - **定时模式**每天巴黎时间 08:00 检查，允许延迟 10 分钟。五小时窗口已经启动时会跳过。只想修改 Gemini 的时间，可以在 `[wake.targets.agy-gemini.five_hour]` 下设置 `times`。星期一为 1，星期日为 7。
-- 同一工具同时满足两条规则时只发送一次低思考等级的请求。额度窗口缺失或耗尽时会跳过，发送前还会检查每周余额。实际周期起点由平台决定。独立 Claude 依赖状态栏缓存，如果状态栏不常运行，建议保持该工具的唤醒关闭。
+- 同一工具同时满足两条规则时只发送一次低思考等级的请求。额度窗口缺失或耗尽时会跳过，发送前还会检查每周余额。实际周期起点由平台决定。独立 Claude 依赖状态栏缓存（除非已开启 `sync.claude.oauth_probe = true`），如果状态栏不常运行，建议保持该工具的唤醒关闭。
 
 用 `qcal run --dry-run` 预览唤醒和同步，用 `qcal wake` 检查已开启的唤醒规则，用 `qcal run` 检查唤醒后同步所有日程。要停止某个工具的唤醒，在对应的 `[wake.targets.<工具>]` 中设置 `enabled = false`。
 
@@ -251,5 +252,5 @@ model = "auto"
 | --- | --- |
 | `qcal ping` 失败 | **Google**：核对 `/exec` 网址、Web 应用访问权限和脚本属性 `QCAL_SECRET`；**Outlook**：核对 `client_id`、`Calendars.ReadWrite` 与 `offline_access` 权限，必要时重新运行 `qcal auth outlook`；**Apple**：检查 macOS「日历」自动化授权与 `calendar_name`。 |
 | 某个工具被跳过 | 运行 `qcal probe <目标>`，确认 CLI 已安装并登录。未使用且刷新时间仍在变化的额度默认跳过。 |
-| 日程备注中的使用率没有更新 | **Usage at Sync** 记录的是写入时的使用率。运行 `qcal probe` 查看最近可用数据，或用 `qcal sync <目标> --force` 刷新备注。 |
+| 日程备注中的使用率没有更新 | 当 `event_title_quota` 为 `"remaining"` 或 `"used"` 时，每次同步会随用量变化更新；设为 `"off"` 时，**Usage at Sync** 仅为写入快照（直到下次刷新时间变化）。运行 `qcal probe` 查看实时数据，或用 `qcal sync <目标> --force` 刷新备注。 |
 | 定时任务找不到 CLI | 在 `[general]` 中设置 `codex_bin`、`agy_bin` 或 `claude_bin` 的绝对路径。Linux 查看 `journalctl --user -u qcal.service`，macOS 检查 `launchd` plist 的 `PATH` 和日志，同时查看 `~/.local/state/quota-calendar/qcal.log`。 |

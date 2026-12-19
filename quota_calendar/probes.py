@@ -5,7 +5,7 @@ All probing goes through the tools' own official local clients / local state:
                    falling back to the rate-limit snapshots Codex writes into
                    ~/.codex/sessions/**/rollout-*.jsonl
   * Antigravity -> `agy usage --json` (official CLI subcommand)
-  * Claude Code -> quota windows from the local status line cache
+  * Claude Code -> quota windows from the local status line cache (and optional local OAuth usage endpoint)
 No third-party quota tools are used.
 """
 from __future__ import annotations

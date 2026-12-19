@@ -12,7 +12,7 @@ Weekly events are on by default. You can also track 5-hour windows, get reminder
 
 - **Codex** — Calls `account/rateLimits/read` over JSON-RPC through `codex app-server`. If the call fails, it looks for quota data in local session logs.
 - **Antigravity** — Runs `agy usage --json` and reads separate reset times for the Gemini and Claude/GPT model groups.
-- **Claude Code** — Reads the latest `rate_limits` from the [status line](#claude-code). The hook caches only the reset time and usage percentage for each window.
+- **Claude Code** — Reads the latest `rate_limits` from the [status line](#claude-code) cache (saving only the reset time and usage percentage per window), with an optional `oauth_probe = true` fallback that queries Anthropic's OAuth usage endpoint using Claude Code's existing local token (5-minute cache and HTTP 429 cooldown).
 
 **Calendar sync** — `qcal` checks its local sync history per backend and skips unchanged events. Supported backends (usable singly or simultaneously) are:
 
@@ -42,7 +42,7 @@ qcal sync --dry-run
 
 Add the `export` line to your shell profile if needed. Keep the checkout in place when using the symlink. Alternatively, run `pipx install .` from the checkout.
 
-`qcal init` creates `~/.config/quota-calendar/config.toml` and prints a random **QCAL_SECRET** (needed for Option A: Google Calendar). You can probe quotas and preview changes before connecting a calendar. For standalone Claude Code, [connect the status line](#claude-code) first.
+`qcal init` creates `~/.config/quota-calendar/config.toml` and prints a random **QCAL_SECRET** (needed for Option A: Google Calendar). You can probe quotas and preview changes before connecting a calendar. For standalone Claude Code, [connect the status line or enable OAuth probing](#claude-code) first.
 
 ### 2. Connect a calendar backend
 
@@ -122,13 +122,13 @@ reset_expiry = [4320, 1440]
 reminder_minutes = [15]
 ```
 
-- Reminder values are minutes before the event. Use `[]` for no reminders. A target can override `title`, `color`, `event_duration_minutes`, `calendar_id`, and `reminder_minutes`.
+- Reminder values are minutes before the event. Use `[]` for no reminders. A target can override `title`, `color`, `event_duration_minutes`, `calendar_id`, `outlook_calendar_id`, `apple_calendar_id`, and `reminder_minutes`.
 - Set `[general]` → `timezone` to a name such as `Europe/Paris`, or leave it empty to use local time. Events last 15 minutes by default.
 - Set `[general]` → `event_language` to `"en"` (default) or `"zh"` to switch default event titles and descriptions between English and Chinese (explicit `[targets.<name>]` `title` overrides still win).
 - Set `[general]` → `event_title_quota` to `"remaining"` (default, appends e.g. `(60% left)`), `"used"` (`(40% used)`), or `"off"` to omit quota percentage from event titles.
 - Set `[general]` → `verify_interval_hours` (default `24`, `0` disables) to periodically check that synced events still exist in Calendar and recreate deleted ones automatically.
 - **Turning a window off** with `false` removes its automatically managed event on the next full sync if there is a local sync record. Preview removals with `qcal sync --dry-run`.
-- Use `QCAL_CONFIG` to select a different TOML file. `QCAL_WEBHOOK_URL` and `QCAL_SECRET` override the values in the file.
+- Use `QCAL_CONFIG` to select a different TOML file. `QCAL_WEBHOOK_URL`, `QCAL_SECRET`, and `QCAL_OUTLOOK_CLIENT_ID` override the values in the file.
 
 ### Codex reset credits
 
@@ -147,7 +147,7 @@ Merge this setting into `~/.claude/settings.json` for the same user who runs `qc
 }
 ```
 
-Start an interactive session with `claude` or `claude --remote-control`. After a reply, run `qcal probe claude claude-5h` in another terminal. Look for `via claude statusline`. For each window, qcal saves only the reset timestamp and usage percentage supplied by the [Claude Code status line](https://code.claude.com/docs/en/statusline).
+Start an interactive terminal session with `claude`. After a reply, run `qcal probe claude claude-5h` in another terminal. Look for `via claude statusline`. For each window, qcal saves only the reset timestamp and usage percentage supplied by the [Claude Code status line](https://code.claude.com/docs/en/statusline).
 
 For an optional weekly fallback, edit `[sync.claude]` in qcal’s TOML file. Replace the example with your own reset time. Omit `schedule` to skip the event when no valid status data is available.
 
@@ -156,6 +156,7 @@ For an optional weekly fallback, edit `[sync.claude]` in qcal’s TOML file. Rep
 weekly = true
 five_hour = false
 source = "claude"
+# oauth_probe = true
 schedule = "Fri 02:00 Europe/Paris"
 ```
 
@@ -241,7 +242,7 @@ model = "auto"
 
 - **Continuous** checks a known reset after the configured delay. A 15:02:27 reset gets a check at 15:05:27 with the settings above. If no prior reset is known and the quota is full, the first check may send a request immediately.
 - **Scheduled** checks daily at 08:00 Paris time with a 10-minute grace period. It skips an active 5-hour window. To override just one tool, set `times` under `[wake.targets.agy-gemini.five_hour]`. Monday is 1 and Sunday is 7.
-- When both rules apply, qcal sends one request per tool at low effort. It skips missing or exhausted windows and checks the weekly balance first. The provider determines when a new window starts. Standalone Claude relies on cached status data, so keep its wake-ups off if the status line runs infrequently.
+- When both rules apply, qcal sends one request per tool at low effort. It skips missing or exhausted windows and checks the weekly balance first. The provider determines when a new window starts. Standalone Claude relies on cached status data unless `sync.claude.oauth_probe = true` is enabled, so keep its wake-ups off if the status line runs infrequently.
 
 Use `qcal run --dry-run` to preview both stages, `qcal wake` to check enabled wake rules, or `qcal run` to check them and sync all events. To stop wake-ups for a tool, set `enabled = false` in its `[wake.targets.<tool>]` section.
 
@@ -251,5 +252,5 @@ Use `qcal run --dry-run` to preview both stages, `qcal wake` to check enabled wa
 | --- | --- |
 | `qcal ping` fails | **Google**: check the deployed `/exec` URL, web app access, and matching `QCAL_SECRET` script property. **Outlook**: verify `client_id`, `Calendars.ReadWrite` + `offline_access` permissions, and re-run `qcal auth outlook`. **Apple**: approve macOS Calendar automation permission and verify `calendar_name`. |
 | A tool is skipped | Run `qcal probe <target>`. Check CLI login and availability. Unused quotas with moving reset times are skipped by default. |
-| Usage in Calendar looks stale | **Usage at Sync** is a snapshot. Use `qcal probe` for the latest available values or `qcal sync <target> --force` to refresh the event. |
+| Usage in Calendar looks stale | When `event_title_quota` is `"remaining"` or `"used"`, usage updates on each sync when it changes. When set to `"off"`, **Usage at Sync** is a snapshot until the next reset change. Use `qcal probe` for live values or `qcal sync <target> --force` to refresh the event. |
 | The timer cannot find a CLI | Set the absolute `codex_bin`, `agy_bin`, or `claude_bin` path under `[general]`. On Linux check `journalctl --user -u qcal.service`; on macOS check your `launchd` plist `PATH` and logs; also check `~/.local/state/quota-calendar/qcal.log`. |

@@ -1,4 +1,4 @@
-"""qcal — sync AI tool quota reset times to Google Calendar."""
+"""qcal — sync AI tool quota reset times to Google, Outlook, and Apple Calendar."""
 from __future__ import annotations
 
 import argparse
