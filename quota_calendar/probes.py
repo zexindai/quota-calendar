@@ -10,13 +10,20 @@ No third-party quota tools are used.
 """
 from __future__ import annotations
 
+import email.utils
+import hashlib
 import json
 import os
 import queue
+import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
+import unicodedata
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,6 +34,13 @@ from .state import save_json
 
 WEEK_MINUTES = 7 * 24 * 60
 CLAUDE_VIA = "claude statusline"
+CLAUDE_OAUTH_VIA = "claude oauth"
+CLAUDE_OAUTH_URL = "https://api.anthropic.com/api/oauth/usage"
+CLAUDE_OAUTH_BETA = "oauth-2025-04-20"
+CLAUDE_OAUTH_CACHE_TTL = 300
+CLAUDE_OAUTH_DEFAULT_429_WAIT = 900
+CLAUDE_OAUTH_MAX_429_WAIT = 7200
+CLAUDE_KEYCHAIN_SERVICE = "Claude Code-credentials"
 
 
 class ProbeError(Exception):
@@ -118,6 +132,234 @@ def capture_claude_statusline(stream: TextIO) -> None:
             if window["used_percentage"] is None or old.used_percent == window["used_percentage"]:
                 continue
         save_json(_claude_path(period), window)
+
+
+def _claude_oauth_cache_path() -> Path:
+    return state_dir() / "claude-oauth-cache.json"
+
+
+def _claude_oauth_env_blocked() -> bool:
+    for var in ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"):
+        if os.environ.get(var, "").strip().lower() in ("1", "true", "yes"):
+            return True
+    base_url = os.environ.get("ANTHROPIC_BASE_URL", "").strip().rstrip("/")
+    return bool(base_url and base_url != "https://api.anthropic.com")
+
+
+def _read_claude_keychain_creds() -> Optional[Dict[str, Any]]:
+    if sys.platform != "darwin":
+        return None
+    config_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+    suffix = ""
+    if config_dir:
+        digest = hashlib.sha256(unicodedata.normalize("NFC", config_dir).encode("utf-8")).hexdigest()[:8]
+        suffix = f"-{digest}"
+    service = f"{CLAUDE_KEYCHAIN_SERVICE}{suffix}"
+    user = os.environ.get("USER") or ""
+    if not re.fullmatch(r"[a-zA-Z0-9._-]+", user):
+        user = "claude-code-user"
+    for args in (
+        ["find-generic-password", "-a", user, "-w", "-s", service],
+        ["find-generic-password", "-w", "-s", service],
+    ):
+        try:
+            cp = subprocess.run(["security", *args], capture_output=True, text=True,
+                                timeout=2, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if cp.returncode != 0 or not cp.stdout.strip():
+            continue
+        try:
+            parsed = json.loads(cp.stdout.strip())
+        except ValueError:
+            continue
+        oauth = parsed.get("claudeAiOauth") if isinstance(parsed, dict) else None
+        if isinstance(oauth, dict) and isinstance(oauth.get("accessToken"), str) and oauth["accessToken"]:
+            return parsed
+    return None
+
+
+def _read_claude_oauth_token(now: Optional[float] = None) -> Optional[str]:
+    if _claude_oauth_env_blocked():
+        return None
+    now = time.time() if now is None else now
+    creds = _read_claude_keychain_creds()
+    if creds is None:
+        base = Path(os.environ["CLAUDE_CONFIG_DIR"]) if os.environ.get("CLAUDE_CONFIG_DIR") else Path.home() / ".claude"
+        try:
+            creds = json.loads((base / ".credentials.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+    oauth = creds.get("claudeAiOauth") if isinstance(creds, dict) else None
+    if not isinstance(oauth, dict):
+        return None
+    token = oauth.get("accessToken")
+    if not isinstance(token, str) or not token.strip():
+        return None
+    expires = oauth.get("expiresAt")
+    if isinstance(expires, (int, float)) and not isinstance(expires, bool):
+        exp_s = float(expires) / 1000.0 if expires > 1e12 else float(expires)
+        if exp_s <= now:
+            return None
+    return token
+
+
+def _parse_retry_after(value: Optional[str], now: float) -> float:
+    wait_s = float(CLAUDE_OAUTH_DEFAULT_429_WAIT)
+    if value:
+        raw = value.strip()
+        try:
+            wait_s = float(raw)
+        except ValueError:
+            try:
+                dt = email.utils.parsedate_to_datetime(raw)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                wait_s = dt.timestamp() - now
+            except (TypeError, ValueError, OverflowError):
+                pass
+    return max(60.0, min(float(CLAUDE_OAUTH_MAX_429_WAIT), wait_s))
+
+
+def _parse_claude_oauth_payload(
+    data: Any, include_expired: bool = False
+) -> tuple[Dict[str, Window], Dict[str, Dict[str, Any]]]:
+    windows: Dict[str, Window] = {}
+    raw_out: Dict[str, Dict[str, Any]] = {}
+    if not isinstance(data, dict):
+        return windows, raw_out
+    for key, period in (("seven_day", "weekly"), ("five_hour", "five_hour")):
+        item = data.get(key)
+        if not isinstance(item, dict):
+            continue
+        reset_raw = item.get("resets_at")
+        reset: Optional[datetime] = None
+        if isinstance(reset_raw, str):
+            try:
+                parsed_dt = datetime.fromisoformat(reset_raw.replace("Z", "+00:00"))
+                if parsed_dt.tzinfo is not None:
+                    reset = parsed_dt.astimezone(timezone.utc)
+            except ValueError:
+                reset = None
+        elif isinstance(reset_raw, (int, float)) and not isinstance(reset_raw, bool):
+            reset = _epoch(reset_raw)
+        if reset is None:
+            continue
+        util_raw = item.get("utilization")
+        util: Optional[float] = None
+        if util_raw is not None:
+            if isinstance(util_raw, bool):
+                continue
+            try:
+                util = float(util_raw)
+            except (TypeError, ValueError):
+                continue
+            if not 0 <= util <= 100:
+                continue
+        validated = _claude_window(
+            {"resets_at": reset.timestamp(), "used_percentage": util},
+            period,
+            include_expired=include_expired,
+        )
+        if not validated:
+            continue
+        raw_out[period] = validated
+        windows[period] = Window(
+            datetime.fromtimestamp(validated["resets_at"], timezone.utc),
+            validated["used_percentage"],
+            f"Claude {period}",
+            {"via": CLAUDE_OAUTH_VIA},
+        )
+    return windows, raw_out
+
+
+def claude_statusline_fresh(period: str, max_age: float = CLAUDE_OAUTH_CACHE_TTL) -> Optional[Window]:
+    path = _claude_path(period)
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        return None
+    if 0 <= time.time() - mtime < max_age:
+        return probe_claude(period)
+    return None
+
+
+def _load_claude_oauth_cache() -> Dict[str, Any]:
+    try:
+        data = json.loads(_claude_oauth_cache_path().read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _cached_oauth_windows(cache: Dict[str, Any], include_expired: bool) -> Dict[str, Window]:
+    out: Dict[str, Window] = {}
+    stored = cache.get("windows")
+    if not isinstance(stored, dict):
+        return out
+    for period in ("weekly", "five_hour"):
+        validated = _claude_window(stored.get(period), period, include_expired=include_expired)
+        if validated:
+            out[period] = Window(
+                datetime.fromtimestamp(validated["resets_at"], timezone.utc),
+                validated["used_percentage"],
+                f"Claude {period}",
+                {"via": CLAUDE_OAUTH_VIA},
+            )
+    return out
+
+
+def probe_claude_oauth(cfg: Dict[str, Any], log, *, include_expired: bool = False) -> Dict[str, Window]:
+    cache = _load_claude_oauth_cache()
+    now = time.time()
+    limited_until = float(cache.get("rate_limited_until", 0) or 0)
+    if now < limited_until:
+        log.info("claude oauth usage in 429 cooldown (%.0fs remaining)", limited_until - now)
+        return _cached_oauth_windows(cache, include_expired)
+    fetched_at = float(cache.get("fetched_at", 0) or 0)
+    if cache.get("windows") and 0 <= now - fetched_at < CLAUDE_OAUTH_CACHE_TTL:
+        return _cached_oauth_windows(cache, include_expired)
+    token = _read_claude_oauth_token(now)
+    if not token:
+        log.info("claude oauth usage skipped: no valid local token")
+        return _cached_oauth_windows(cache, include_expired)
+    req = urllib.request.Request(
+        CLAUDE_OAUTH_URL,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+            "anthropic-beta": CLAUDE_OAUTH_BETA,
+            "User-Agent": "quota-calendar",
+        },
+        method="GET",
+    )
+    timeout = min(float(cfg.get("http_timeout_seconds", 30)), 15.0)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 429:
+            retry_hdr = (exc.headers.get("Retry-After") or exc.headers.get("retry-after")) if exc.headers else None
+            wait_s = _parse_retry_after(retry_hdr, now)
+            save_json(_claude_oauth_cache_path(), {
+                "fetched_at": fetched_at,
+                "rate_limited_until": now + wait_s,
+                "windows": cache.get("windows", {}) if isinstance(cache.get("windows"), dict) else {},
+            })
+            log.warning("claude oauth usage rate-limited (429), cooling down for %.0fs", wait_s)
+        else:
+            log.warning("claude oauth usage HTTP %s", exc.code)
+        return _cached_oauth_windows(cache, include_expired)
+    except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
+        log.warning("claude oauth usage request failed: %s", type(exc).__name__)
+        return _cached_oauth_windows(cache, include_expired)
+    windows, raw = _parse_claude_oauth_payload(payload, include_expired=include_expired)
+    save_json(_claude_oauth_cache_path(), {
+        "fetched_at": now,
+        "rate_limited_until": 0,
+        "windows": raw,
+    })
+    return windows
 
 
 # --------------------------------------------------------------------------- Codex

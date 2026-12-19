@@ -153,3 +153,18 @@ title = "My Codex"
         self.assertEqual(cfg["targets"]["agy-gemini"]["title"], "AGY Gemini 额度刷新")
         self.path.write_text('[general]\nevent_title_quota = "off"\n')
         self.assertEqual(config.load_config()["event_title_quota"], "off")
+
+    def test_claude_oauth_probe_option(self):
+        self.path.write_text("""
+[sync.claude]
+weekly = true
+five_hour = true
+oauth_probe = true
+""")
+        cfg = config.load_config()
+        self.assertEqual(cfg["targets"]["claude"]["source"], "claude")
+        self.assertTrue(cfg["targets"]["claude"]["oauth_probe"])
+        self.assertTrue(cfg["targets"]["claude-5h"]["oauth_probe"])
+        self.path.write_text('[sync.claude]\noauth_probe = "yes"\n')
+        with self.assertRaises(config.ConfigError):
+            config.load_config()

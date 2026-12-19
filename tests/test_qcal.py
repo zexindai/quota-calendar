@@ -802,6 +802,131 @@ secret = "s3cret"
         self.assertIn("codex", self.fake.events)
         self.assertIn("claude", self.fake.events)
 
+    def test_claude_oauth_probe_cache_429_and_sync(self):
+        claude_dir = Path(self.tmp.name) / "claude"
+        claude_dir.mkdir()
+        secret_tok = "sk-ant-oat01-TESTSECRETTOKEN"
+        now = datetime.now(timezone.utc)
+        weekly_reset = now + timedelta(days=5)
+        short_reset = now + timedelta(hours=4)
+        creds = {
+            "claudeAiOauth": {
+                "accessToken": secret_tok,
+                "expiresAt": int((now + timedelta(hours=1)).timestamp() * 1000),
+            }
+        }
+        (claude_dir / ".credentials.json").write_text(json.dumps(creds))
+        payload = {
+            "seven_day": {"utilization": 39, "resets_at": weekly_reset.isoformat().replace("+00:00", "Z")},
+            "five_hour": {"utilization": 12, "resets_at": short_reset.isoformat().replace("+00:00", "Z")},
+        }
+
+        class FakeResp:
+            def __init__(self, body):
+                self._body = json.dumps(body).encode("utf-8")
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        calls = []
+        real_open = urllib.request.urlopen
+
+        def fake_open(req, timeout=None):
+            if req.full_url.startswith("http://127.0.0.1:"):
+                return real_open(req, timeout=timeout)
+            calls.append(req)
+            self.assertEqual(req.get_header("Authorization"), f"Bearer {secret_tok}")
+            return FakeResp(payload)
+
+        toml_path = Path(self.tmp.name) / "config.toml"
+        toml_path.write_text(f"""
+[google]
+webhook_url = {json.dumps(f"http://127.0.0.1:{self.srv.server_port}/exec")}
+secret = "s3cret"
+
+[sync.claude]
+weekly = true
+five_hour = false
+source = "claude"
+oauth_probe = true
+schedule = "Fri 02:00 Europe/Paris"
+""")
+        env_patch = {
+            "CLAUDE_CONFIG_DIR": str(claude_dir),
+            "QCAL_CONFIG": str(toml_path),
+            "CLAUDE_CODE_USE_BEDROCK": "",
+            "CLAUDE_CODE_USE_VERTEX": "",
+            "ANTHROPIC_BASE_URL": "",
+        }
+        with mock.patch.dict(os.environ, env_patch), \
+                mock.patch.object(probes, "_read_claude_keychain_creds", return_value=None), \
+                mock.patch("quota_calendar.probes.urllib.request.urlopen", side_effect=fake_open):
+            # First probe hits API once; second hits 5-minute cache.
+            rc, out, err = self.run_cli("probe", "claude", "claude-5h")
+            self.assertEqual(rc, 0)
+            self.assertIn("via claude oauth", out)
+            self.assertNotIn(secret_tok, out + err)
+            self.assertEqual(len(calls), 1)
+            rc2, out2, _ = self.run_cli("probe", "claude")
+            self.assertEqual(rc2, 0)
+            self.assertIn("via claude oauth", out2)
+            self.assertEqual(len(calls), 1)
+
+            # Sync replaces a prior fallback event even when reset minute matches.
+            fallback_reset = round_minute(weekly_reset).isoformat().replace("+00:00", "Z")
+            self.fake.events["claude"] = {"title": "Claude Reset", "start": fallback_reset}
+            Path(os.environ["QCAL_STATE"]).write_text(json.dumps({
+                "claude": {"reset": fallback_reset, "via": "weekly Fri 02:00 Europe/Paris", "title": "Claude Reset"}
+            }))
+            rc, out, err = self.run_cli("sync", "claude")
+            self.assertEqual(rc, 0)
+            self.assertEqual(self.fake.events["claude"]["title"], "Claude Reset (61% left)")
+            self.assertNotIn(secret_tok, out + err)
+            self.assertEqual(len(calls), 1)
+
+            # Fresh statusline takes precedence over HTTP call.
+            probes._claude_oauth_cache_path().unlink()
+            fresh_win = {"resets_at": (now + timedelta(days=4)).timestamp(), "used_percentage": 22}
+            probes.capture_claude_statusline(io.StringIO(json.dumps({"rate_limits": {"seven_day": fresh_win}})))
+            rc, out, _ = self.run_cli("probe", "claude")
+            self.assertEqual(rc, 0)
+            self.assertIn("via claude statusline", out)
+            self.assertEqual(len(calls), 1)
+
+            # 429 persists cooldown and skips subsequent HTTP requests.
+            probes._claude_path("weekly").unlink()
+            err429 = urllib.error.HTTPError(probes.CLAUDE_OAUTH_URL, 429, "Too Many Requests",
+                                            {"Retry-After": "1800"}, None)
+            with mock.patch("quota_calendar.probes.urllib.request.urlopen", side_effect=err429) as mock429:
+                res1 = probes.probe_claude_oauth({}, cli.log)
+                res2 = probes.probe_claude_oauth({}, cli.log)
+                self.assertEqual(res1, {})
+                self.assertEqual(res2, {})
+                self.assertEqual(mock429.call_count, 1)
+            cache = json.loads(probes._claude_oauth_cache_path().read_text())
+            self.assertGreater(cache["rate_limited_until"], now.timestamp() + 1700)
+
+            # Blocked env and expired token perform 0 HTTP requests.
+            probes._claude_oauth_cache_path().unlink()
+            with mock.patch("quota_calendar.probes.urllib.request.urlopen") as mock_req:
+                with mock.patch.dict(os.environ, {"CLAUDE_CODE_USE_BEDROCK": "1"}):
+                    self.assertEqual(probes.probe_claude_oauth({}, cli.log), {})
+                with mock.patch.dict(os.environ, {"ANTHROPIC_BASE_URL": "https://proxy.example.com"}):
+                    self.assertEqual(probes.probe_claude_oauth({}, cli.log), {})
+                creds["claudeAiOauth"]["expiresAt"] = int((now - timedelta(minutes=5)).timestamp() * 1000)
+                (claude_dir / ".credentials.json").write_text(json.dumps(creds))
+                self.assertEqual(probes.probe_claude_oauth({}, cli.log), {})
+                mock_req.assert_not_called()
+
+        log_text = (Path(self.tmp.name) / "st" / "quota-calendar" / "qcal.log").read_text()
+        self.assertNotIn(secret_tok, log_text)
+
 
 if __name__ == "__main__":
     unittest.main()

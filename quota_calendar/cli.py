@@ -22,6 +22,7 @@ from .timeparse import TimeParseError, fmt_delta, fmt_local, from_iso, local_tz,
 
 log = logging.getLogger("qcal")
 CODEX_EXPIRY = "codex-expiry"
+CLAUDE_LIVE_VIAS = (probes.CLAUDE_VIA, probes.CLAUDE_OAUTH_VIA)
 
 
 class UI:
@@ -185,8 +186,8 @@ def push(cfg, state, ui: UI, target: str, reset: datetime, info: Dict[str, Any],
     if count is not None and count != prev.get("banked_resets"):
         same = False
     # Replace the estimated time/usage once, even when the estimate was accurate.
-    if info.get("via") == probes.CLAUDE_VIA:
-        if prev.get("via") != probes.CLAUDE_VIA or (
+    if info.get("via") in CLAUDE_LIVE_VIAS:
+        if prev.get("via") not in CLAUDE_LIVE_VIAS or (
             prev.get("used_percent") is None and info.get("used_percent") is not None
         ):
             same = False
@@ -262,7 +263,7 @@ def push(cfg, state, ui: UI, target: str, reset: datetime, info: Dict[str, Any],
         "event_id": resp.get("event_id"),
         "result": result,
     }
-    if info.get("via") == probes.CLAUDE_VIA:
+    if info.get("via") in CLAUDE_LIVE_VIAS:
         entry["used_percent"] = info.get("used_percent")
     if count is not None:
         entry["banked_resets"] = count
@@ -309,7 +310,16 @@ def collect_auto(cfg, ui: UI, wanted: Optional[List[str]], snapshots=None) -> Di
         src = spec.get("source")
         period = "five_hour" if n.endswith("-5h") else "weekly"
         if src == "claude":
-            window = probes.probe_claude(period)
+            if spec.get("oauth_probe"):
+                window = probes.claude_statusline_fresh(period)
+                if not window:
+                    if "claude_oauth" not in cache:
+                        cache["claude_oauth"] = probes.probe_claude_oauth(cfg, log)
+                    window = cache["claude_oauth"].get(period)
+                if not window:
+                    window = probes.probe_claude(period)
+            else:
+                window = probes.probe_claude(period)
             if window:
                 cache.setdefault("claude", ({}, None))[0][period] = window
                 results[n] = (window, None)

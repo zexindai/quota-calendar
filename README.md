@@ -161,6 +161,8 @@ schedule = "Fri 02:00 Europe/Paris"
 
 Use `source = "weekly"` for a fixed schedule or `source = "manual"` for manual entry only.
 
+If you run Claude Code headlessly (e.g., via Paseo or `claude rc`), the interactive status line does not fire. As an opt-in fallback, add `oauth_probe = true` under `[sync.claude]` to query Anthropic’s OAuth usage endpoint (`https://api.anthropic.com/api/oauth/usage`) using Claude Code’s existing local OAuth token (never refreshed or logged, skipped for Bedrock/Vertex/custom base URLs, with a 5-minute cache and HTTP 429 `Retry-After` cooldown). Fresh status line data always takes precedence.
+
 ## Everyday commands
 
 | Task | Command |

@@ -138,7 +138,15 @@ def due_periods(policy, state, now):
 def live_windows(name, cfg, cache):
     """Never use historical Codex logs or a fixed weekly fallback to authorize a prompt."""
     if name == "claude":
-        return {p: probes.probe_claude(p, include_expired=True) for p in PERIOD_SECONDS}
+        out = {p: probes.probe_claude(p, include_expired=True) for p in PERIOD_SECONDS}
+        if cfg["targets"].get("claude", {}).get("oauth_probe"):
+            if "claude_oauth" not in cache:
+                cache["claude_oauth"] = probes.probe_claude_oauth(cfg, log, include_expired=True)
+            oauth = cache["claude_oauth"]
+            for p in PERIOD_SECONDS:
+                if probes.claude_statusline_fresh(p) is None and oauth.get(p) is not None:
+                    out[p] = oauth[p]
+        return out
     if name == "codex":
         binary = probes.find_bin("codex", cfg.get("codex_bin"))
         if not binary:

@@ -72,6 +72,7 @@ DEFAULTS: Dict[str, Any] = {
         "claude": {
             "title": "Claude Reset",
             "source": "manual",
+            "oauth_probe": False,
             "enabled": True,
         },
     },
@@ -104,6 +105,7 @@ for _name in TOOLS:
         "source": "claude" if _name == "claude" else _base["source"],
         "enabled": False,
         "reminder_minutes": [],
+        **({"oauth_probe": _base["oauth_probe"]} if "oauth_probe" in _base else {}),
         **({"bucket": _base["bucket"].replace("weekly", "5h")} if "bucket" in _base else {}),
     }
 
@@ -216,13 +218,17 @@ def _toml_settings(data):
     switches = settings.get("sync", {})
     if isinstance(switches, dict) and isinstance(switches.get("claude"), dict):
         claude = switches["claude"]
-        spec = {key: claude.pop(key) for key in ("source", "schedule") if key in claude}
-        if "schedule" in spec:
+        spec = {key: claude.pop(key) for key in ("source", "schedule", "oauth_probe") if key in claude}
+        if "oauth_probe" in spec and type(spec["oauth_probe"]) is not bool:
+            raise ConfigError("sync.claude.oauth_probe 必须为布尔值")
+        if "schedule" in spec or "oauth_probe" in spec:
             spec.setdefault("source", "claude")
         if spec.get("source", "claude") not in ("manual", "weekly", "claude"):
             raise ConfigError("sync.claude.source 应为 manual、weekly 或 claude")
         if spec:
             user["targets"]["claude"] = spec
+        if "oauth_probe" in spec:
+            user["targets"]["claude-5h"] = {"oauth_probe": spec["oauth_probe"]}
     return user, settings
 
 
